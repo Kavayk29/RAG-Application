@@ -1,0 +1,11 @@
+# Keep secrets, local tools and tests out of the image.
+.env
+.venv/
+.git/
+.github/
+.pytest_cache/
+__pycache__/
+*.pyc
+tests/
+docs/
+.vscode/

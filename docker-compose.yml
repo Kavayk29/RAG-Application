@@ -1,0 +1,31 @@
+# Local development databases. Start: docker compose up -d   Stop: docker compose down
+# The password below is for local development only; deployed databases use their own secret URLs.
+# Host ports 6380 and 5433, so the LLM Gateway's databases (6379, 5432) can run at the same time.
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 5
+
+  postgres:
+    # Postgres 17 with the pgvector extension already installed (plain postgres images do not have it).
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag_local
+      POSTGRES_DB: rag
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data  # keeps data when the container restarts
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag"]
+      interval: 5s
+      retries: 5
+
+volumes:
+  pgdata:
