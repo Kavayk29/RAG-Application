@@ -1,3 +1,6 @@
+from datetime import datetime
+from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -20,3 +23,15 @@ class Me(BaseModel):
 
     user: User | None  # None = not logged in
     google_login: bool
+
+
+class Document(BaseModel):
+    """One uploaded PDF, as the sidebar shows it. The file itself is in object storage."""
+
+    id: int
+    filename: str
+    size_bytes: int
+    status: Literal["uploading", "queued", "processing", "ready", "failed"]
+    pages: int | None  # known once the worker has opened it
+    error: str | None  # why it failed, in words the user can act on
+    created_at: datetime

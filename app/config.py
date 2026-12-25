@@ -30,10 +30,36 @@ class Settings(BaseSettings):
     session_max_seconds: int = 30 * 24 * 60 * 60  # must log in again after this, even if active
     # Signs the short-lived cookie that protects the trip to Google. Set a fixed value when running several servers.
     oauth_state_secret: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
+    # PDF files live in object storage: Backblaze B2, through its S3-compatible API. Use a separate bucket per
+    # environment (dev on your PC, prod on Render), each with a key that can reach only that bucket.
+    s3_endpoint: str = ""  # e.g. https://s3.us-west-004.backblazeb2.com (shown on the bucket's page)
+    s3_region: str = ""  # the middle part of the endpoint, e.g. us-west-004
+    s3_bucket: str = ""
+    s3_access_key_id: str = ""  # B2 "keyID"
+    s3_secret_access_key: str = ""  # B2 "applicationKey", shown only once when the key is made
+    # Upload limits. They keep one user from filling the bucket, which also keeps storage inside B2's free 10 GB.
+    max_pdf_bytes: int = 20 * 1024 * 1024  # 20 MB per PDF
+    max_pdfs_per_user: int = 20
+    max_pdf_pages: int = 500  # longer PDFs fail with a clear message; every page costs embedding time later
+    # The ingestion worker: opens each uploaded PDF in the background.
+    # true: it runs inside the API process (one server to start, and the only option on Render's free plan).
+    # false: run it on its own with "python -m app.worker", so it can be scaled or restarted without the API.
+    run_worker_in_api: bool = True
+    worker_concurrency: int = 2  # PDFs processed at the same time by one worker
+    worker_poll_seconds: float = 2.0  # how often an idle worker looks for new PDFs
+    max_attempts: int = 3  # tries per PDF before it is marked failed
+    processing_timeout_seconds: int = 10 * 60  # a PDF "processing" longer than this is assumed lost (worker crashed)
+    # Cleanup, run by the worker: PDFs unused for this many days are deleted, file and row.
+    retention_days: int = 30
+    cleanup_interval_seconds: int = 60 * 60
 
     @property
     def google_login_enabled(self) -> bool:
         return bool(self.google_client_id and self.google_client_secret)
+
+    @property
+    def storage_enabled(self) -> bool:
+        return all((self.s3_endpoint, self.s3_region, self.s3_bucket, self.s3_access_key_id, self.s3_secret_access_key))
 
 
 @lru_cache

@@ -1,5 +1,5 @@
 // The web page. It calls the same API as any other client; the browser adds the session cookie by itself.
-// Phase 1 is the shell: login, logout and delete account. Upload and chat are added in later phases.
+// Phase 1: login, logout and delete account. Phase 2: upload, list and delete PDFs. Chat comes in later phases.
 
 const $ = (id) => document.getElementById(id);
 
@@ -15,10 +15,12 @@ class ApiError extends Error {
 async function api(method, path, body) {
   let response;
   try {
+    // A file upload (FormData) is sent as it is: the browser sets its own Content-Type with the file boundary.
+    const isForm = body instanceof FormData;
     response = await fetch(path, {
       method,
-      headers: body ? { "Content-Type": "application/json" } : {},
-      body: body ? JSON.stringify(body) : undefined,
+      headers: body && !isForm ? { "Content-Type": "application/json" } : {},
+      body: isForm ? body : body ? JSON.stringify(body) : undefined,
     });
   } catch {
     throw new ApiError(0, "Cannot reach the server. Check that it is running.");
@@ -65,7 +67,124 @@ async function start() {
   $("login").hidden = true;
   $("app").hidden = false;
   $("user-name").textContent = me.user.name;
+  await loadDocuments();
 }
+
+// ---------- PDFs ----------
+
+const MAX_MB = 20; // the server checks this too; checking here first saves uploading a file that would be refused
+const STATUS_TEXT = { uploading: "Uploading", queued: "Uploaded", processing: "Processing", ready: "Processed", failed: "Failed" };
+const IN_PROGRESS = new Set(["uploading", "queued", "processing"]);
+let refreshTimer;
+
+async function loadDocuments() {
+  clearTimeout(refreshTimer);
+  try {
+    const documents = await (await api("GET", "/documents")).json();
+    renderDocuments(documents);
+    // While a PDF is still being processed, ask again in a few seconds so its status updates by itself.
+    if (documents.some((d) => IN_PROGRESS.has(d.status))) refreshTimer = setTimeout(loadDocuments, 3000);
+  } catch (error) {
+    handleError(error);
+  }
+}
+
+function renderDocuments(documents) {
+  $("docs-empty").hidden = documents.length > 0;
+  $("documents").replaceChildren(...documents.map(documentRow));
+  const ready = documents.some((d) => d.status === "ready");
+  $("input").placeholder = ready ? "Chat comes in a later phase" : "Upload a PDF first";
+}
+
+function documentRow(doc) {
+  // Built with textContent, never innerHTML: a file name like "<img onerror=...>.pdf" stays plain text.
+  const row = document.createElement("li");
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = doc.filename;
+  name.title = doc.pages ? `${doc.filename} · ${doc.pages} pages` : doc.filename;
+  const badge = document.createElement("span");
+  badge.className = `badge ${doc.status}`;
+  badge.textContent = STATUS_TEXT[doc.status];
+  const remove = document.createElement("button");
+  remove.className = "quiet danger remove";
+  remove.textContent = "Delete";
+  remove.setAttribute("aria-label", `Delete ${doc.filename}`);
+  remove.onclick = () => deleteDocument(doc, remove);
+  row.append(name, badge, remove);
+  if (doc.status === "failed" && doc.error) {
+    const why = document.createElement("p");
+    why.className = "why";
+    why.textContent = doc.error;
+    row.append(why);
+  }
+  return row;
+}
+
+// Same two-click pattern as account delete: the first click asks, the second deletes.
+async function deleteDocument(doc, button) {
+  if (!button.classList.contains("sure")) {
+    button.classList.add("sure");
+    button.textContent = "Sure?";
+    setTimeout(() => {
+      button.classList.remove("sure");
+      button.textContent = "Delete";
+    }, 4000);
+    return;
+  }
+  button.disabled = true;
+  try {
+    await api("DELETE", `/documents/${doc.id}`);
+    showError(null);
+  } catch (error) {
+    handleError(error);
+  }
+  await loadDocuments();
+}
+
+function setUploadStatus(text) {
+  $("upload-status").hidden = !text;
+  $("upload-status").textContent = text ?? "";
+}
+
+// One file at a time, so a slow or failing file never mixes up the messages of another.
+async function uploadFiles(fileList) {
+  const problems = [];
+  const alreadyThere = [];
+  $("upload").disabled = true;
+  for (const [i, file] of [...fileList].entries()) {
+    setUploadStatus(`Uploading ${i + 1} of ${fileList.length}: ${file.name}`);
+    if (file.size > MAX_MB * 1024 * 1024) {
+      problems.push(`${file.name}: PDFs can be at most ${MAX_MB} MB`);
+      continue;
+    }
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const response = await api("POST", "/documents", form);
+      // 202 = a new PDF. 200 = the same file (same bytes) is already in the library; nothing was added.
+      if (response.status === 200) {
+        const existing = await response.json();
+        alreadyThere.push(file.name === existing.filename ? file.name : `${file.name} (same file as ${existing.filename})`);
+      }
+    } catch (error) {
+      if (error.status === 401) return handleError(error);
+      problems.push(`${file.name}: ${error.message}`);
+    }
+    await loadDocuments(); // show each PDF as soon as it is stored
+  }
+  $("upload").disabled = false;
+  // Not an error, so it goes in the plain note under the button, not in red.
+  setUploadStatus(alreadyThere.length ? `Already in your PDFs: ${alreadyThere.join(", ")}` : null);
+  showError(problems.length ? problems.join(" · ") : null);
+}
+
+$("upload").onclick = () => $("file-picker").click();
+$("file-picker").onchange = () => {
+  const picked = $("file-picker").files;
+  if (picked.length) uploadFiles(picked);
+  $("file-picker").value = ""; // so picking the same file again still fires onchange
+};
 
 // ---------- Buttons ----------
 

@@ -59,6 +59,19 @@ code { font: 14px/1.5 ui-monospace, Consolas, monospace; background: light-dark(
 #input { flex: 1; max-height: 200px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); resize: none; }
 #input:disabled { opacity: .6; }
 
+/* PDF list: name and status on one line, a delete button that appears on hover or focus */
+.documents { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+.documents li { display: flex; align-items: center; gap: 8px; padding: 6px 4px 6px 8px; border-radius: 8px; }
+.documents li:hover, .documents li:focus-within { background: light-dark(#0000000a, #ffffff0d); }
+.documents .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+.badge { flex: none; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: light-dark(#4f5bd51f, #4f5bd540); color: light-dark(#3a44a8, #c3c8ff); }
+.badge.ready { background: light-dark(#1a7f3726, #3fb95033); color: light-dark(#14632b, #8ee6a0); }
+.badge.failed { background: light-dark(#b3261e1f, #ff9c9433); color: var(--error); }
+.documents .remove { min-height: 28px; padding: 0 8px; font-size: 13px; opacity: 0; }
+.documents li:hover .remove, .documents li:focus-within .remove, .documents .remove.sure { opacity: 1; }
+.documents .why { flex-basis: 100%; margin: 0; font-size: 13px; color: var(--error); }
+.documents li:has(.why) { flex-wrap: wrap; }
+@media (hover: none) { .documents .remove { opacity: 1; } }  /* touch screens have no hover */
 @media (max-width: 760px) {
   #app { grid-template-columns: minmax(0, 1fr); }
   #sidebar { position: fixed; inset: 0 auto 0 0; width: min(310px, 85vw); z-index: 2; visibility: hidden; transform: translateX(-100%); transition: transform .18s, visibility .18s; }

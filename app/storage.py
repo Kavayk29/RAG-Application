@@ -1,6 +1,7 @@
 """All database access.
 
-Postgres is the permanent record: users now; PDFs, chunks, vectors and chats in later phases.
+Postgres is the permanent record: users and documents (facts about each PDF) now; chunks, vectors and chats
+in later phases. The PDF files themselves are in object storage (see files.py).
 Redis holds short-lived data: login sessions now; live answers later.
 """
 
@@ -12,7 +13,8 @@ from redis.asyncio.retry import Retry
 from redis.backoff import ConstantBackoff
 
 from app.config import get_settings
-from app.models import Session, User
+from app.files import document_key
+from app.models import Document, Session, User
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -37,6 +39,37 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Every later table points at users with ON DELETE CASCADE, so deleting a user deletes all their data.
+
+-- One row per uploaded PDF. The file itself is in object storage (Backblaze B2) at storage_key;
+-- this row holds everything about it: whose it is, where it is, and how far processing has got.
+CREATE TABLE IF NOT EXISTS documents (
+    id           SERIAL PRIMARY KEY,
+    user_id      INTEGER     NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    filename     TEXT        NOT NULL,  -- the name the user uploaded, shown in the sidebar
+    size_bytes   INTEGER     NOT NULL,
+    sha256       TEXT        NOT NULL,  -- hash of the bytes: the same file uploaded twice has the same hash
+    storage_key  TEXT,                  -- users/<user_id>/<id>.pdf; set once the id exists, just after insert
+    status       TEXT        NOT NULL DEFAULT 'uploading'
+                 CHECK (status IN ('uploading', 'queued', 'processing', 'ready', 'failed')),
+    error        TEXT,                  -- why it failed, in words the user can act on
+    pages        INTEGER,               -- filled in by the worker
+    attempts     INTEGER     NOT NULL DEFAULT 0,  -- worker tries so far; it gives up after 3
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),  -- updated when a chat searches it; drives the 30-day cleanup
+    -- A user can't have the same file twice. This index also makes "this user's PDFs" lookups and counts fast,
+    -- because user_id is its first column, so no separate index on user_id is needed.
+    UNIQUE (user_id, sha256)
+);
+-- The worker asks "which PDF has waited longest?" over and over. This index holds only waiting rows,
+-- so it stays tiny however many PDFs are ready.
+CREATE INDEX IF NOT EXISTS documents_waiting ON documents (created_at) WHERE status = 'queued';
+
+-- Columns added after the table first existed. CREATE TABLE IF NOT EXISTS skips a table that is already there,
+-- so new columns are added here, each only if missing. (A small, hand-written migration.)
+-- available_at: a PDF that failed for a passing reason (storage briefly down) waits until then before its next try.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS available_at TIMESTAMPTZ NOT NULL DEFAULT now();
+-- processing_started_at: when the worker took it, so a PDF left "processing" by a crashed worker can be found.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS processing_started_at TIMESTAMPTZ;
 """
 
 
@@ -87,11 +120,174 @@ async def find_or_create_google_user(google_sub: str, email: str | None, name: s
 async def delete_user(user_id: int) -> bool:
     """Delete the user row. ON DELETE CASCADE removes everything that belongs to them.
 
-    Files outside Postgres (PDFs in R2, from Phase 2) must be deleted by the caller first:
+    Files outside Postgres (PDFs in B2) must be deleted by the caller first:
     their keys are in rows that this delete removes.
     """
     result = await _pg_pool.execute("DELETE FROM users WHERE id = $1", user_id)
     return result != "DELETE 0"
+
+
+# ---------- Documents: Postgres ----------
+
+DOCUMENT_COLUMNS = "id, filename, size_bytes, status, pages, error, created_at"
+
+
+class TooManyDocuments(Exception):
+    """The user already has the most PDFs allowed."""
+
+
+async def add_document(user_id: int, filename: str, size_bytes: int, sha256: str, max_documents: int) -> tuple[Document, str | None]:
+    """Add a document row in status "uploading", unless the user already has this exact file.
+
+    Returns (document, storage_key). storage_key is None when the file was already there (a duplicate):
+    then nothing was added and the existing document comes back.
+
+    The count check and the insert run in one transaction, under a lock held per user: two uploads at the same
+    moment from the same user wait for each other, so neither can slip past the limit.
+    """
+    async with _pg_pool.acquire() as conn, conn.transaction():
+        # Lock id = the user id. Only this user's uploads wait; other users' uploads go ahead.
+        await conn.execute("SELECT pg_advisory_xact_lock(1, $1)", user_id)
+        existing = await conn.fetchrow(
+            f"SELECT {DOCUMENT_COLUMNS} FROM documents WHERE user_id = $1 AND sha256 = $2", user_id, sha256
+        )
+        if existing:
+            return Document(**existing), None
+        if await conn.fetchval("SELECT count(*) FROM documents WHERE user_id = $1", user_id) >= max_documents:
+            raise TooManyDocuments
+        doc_id = await conn.fetchval(
+            "INSERT INTO documents (user_id, filename, size_bytes, sha256) VALUES ($1, $2, $3, $4) RETURNING id",
+            user_id, filename, size_bytes, sha256,
+        )
+        # The key needs the id, so it is set right after the insert, inside the same transaction.
+        storage_key = document_key(user_id, doc_id)
+        row = await conn.fetchrow(
+            f"UPDATE documents SET storage_key = $2 WHERE id = $1 RETURNING {DOCUMENT_COLUMNS}", doc_id, storage_key
+        )
+        return Document(**row), storage_key
+
+
+async def mark_document_queued(document_id: int) -> Document:
+    """The file is safely in object storage: hand the document to the worker."""
+    row = await _pg_pool.fetchrow(
+        f"UPDATE documents SET status = 'queued' WHERE id = $1 RETURNING {DOCUMENT_COLUMNS}", document_id
+    )
+    return Document(**row)
+
+
+async def remove_document_row(document_id: int) -> None:
+    """Undo add_document, when the file could not be stored."""
+    await _pg_pool.execute("DELETE FROM documents WHERE id = $1", document_id)
+
+
+async def list_documents(user_id: int) -> list[Document]:
+    """The user's PDFs, newest first. Reads only this user's rows (the unique index starts with user_id)."""
+    rows = await _pg_pool.fetch(
+        f"SELECT {DOCUMENT_COLUMNS} FROM documents WHERE user_id = $1 ORDER BY created_at DESC, id DESC", user_id
+    )
+    return [Document(**row) for row in rows]
+
+
+async def document_storage_key(user_id: int, document_id: int) -> str | None:
+    """Where this user's document is stored. None if it doesn't exist or belongs to someone else."""
+    return await _pg_pool.fetchval(
+        "SELECT storage_key FROM documents WHERE id = $1 AND user_id = $2", document_id, user_id
+    )
+
+
+async def delete_document(user_id: int, document_id: int) -> bool:
+    """Delete the row (its chunks go with it, by cascade, from Phase 3). False if it wasn't this user's."""
+    result = await _pg_pool.execute("DELETE FROM documents WHERE id = $1 AND user_id = $2", document_id, user_id)
+    return result != "DELETE 0"
+
+
+# ---------- Documents: the worker's side ----------
+# The queue is the documents table itself: status = 'queued' means "waiting for the worker".
+
+
+async def claim_document() -> asyncpg.Record | None:
+    """Take the PDF that has waited longest and mark it processing. None if nothing is waiting.
+
+    FOR UPDATE SKIP LOCKED: if another worker is taking a row at this same moment, skip that row instead of
+    waiting for it. So several workers never take the same PDF, and never block each other.
+    """
+    return await _pg_pool.fetchrow(
+        """
+        UPDATE documents SET status = 'processing', attempts = attempts + 1, processing_started_at = now()
+        WHERE id = (
+            SELECT id FROM documents
+            WHERE status = 'queued' AND available_at <= now()
+            ORDER BY created_at
+            FOR UPDATE SKIP LOCKED
+            LIMIT 1
+        )
+        RETURNING id, user_id, storage_key, attempts
+        """
+    )
+
+
+async def finish_document(document_id: int, pages: int) -> None:
+    # "AND status = 'processing'": if the user deleted the PDF meanwhile, there is no row and nothing happens.
+    await _pg_pool.execute(
+        "UPDATE documents SET status = 'ready', pages = $2, error = NULL WHERE id = $1 AND status = 'processing'",
+        document_id, pages,
+    )
+
+
+async def fail_document(document_id: int, error: str) -> None:
+    await _pg_pool.execute(
+        "UPDATE documents SET status = 'failed', error = $2 WHERE id = $1 AND status = 'processing'", document_id, error
+    )
+
+
+async def retry_document_later(document_id: int, delay_seconds: int) -> None:
+    """Back to the queue, but not before delay_seconds, so a storage outage isn't hammered with retries."""
+    await _pg_pool.execute(
+        """
+        UPDATE documents SET status = 'queued', available_at = now() + make_interval(secs => $2)
+        WHERE id = $1 AND status = 'processing'
+        """,
+        document_id, delay_seconds,
+    )
+
+
+async def document_exists(document_id: int) -> bool:
+    return bool(await _pg_pool.fetchval("SELECT 1 FROM documents WHERE id = $1", document_id))
+
+
+async def recover_lost_documents(timeout_seconds: int, max_attempts: int) -> int:
+    """PDFs stuck in 'processing' for too long belonged to a worker that crashed or was stopped mid-way.
+    Give them another try, or mark them failed when they have used all their tries."""
+    rows = await _pg_pool.fetch(
+        """
+        UPDATE documents
+        SET status = CASE WHEN attempts >= $2 THEN 'failed' ELSE 'queued' END,
+            error  = CASE WHEN attempts >= $2 THEN 'Processing kept stopping part-way. Delete this PDF and upload it again.' END
+        WHERE status = 'processing' AND processing_started_at < now() - make_interval(secs => $1)
+        RETURNING id
+        """,
+        timeout_seconds, max_attempts,
+    )
+    return len(rows)
+
+
+async def documents_to_clean_up(retention_days: int) -> list[asyncpg.Record]:
+    """Two kinds of rows to delete, with their files:
+    - not used for retention_days (the 30-day rule)
+    - stuck in 'uploading' for over an hour: the server stopped mid-upload, so the file may or may not be there
+    """
+    return await _pg_pool.fetch(
+        """
+        SELECT id, storage_key FROM documents
+        WHERE last_used_at < now() - make_interval(days => $1)
+           OR (status = 'uploading' AND created_at < now() - interval '1 hour')
+        """,
+        retention_days,
+    )
+
+
+async def delete_document_row(document_id: int) -> None:
+    await _pg_pool.execute("DELETE FROM documents WHERE id = $1", document_id)
 
 
 # ---------- Login sessions: Redis ----------

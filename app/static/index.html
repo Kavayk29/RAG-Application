@@ -26,8 +26,11 @@
     <aside id="sidebar">
       <section class="panel">
         <h2>My PDFs</h2>
-        <button id="upload" class="primary" disabled title="Upload comes in Phase 2">Upload PDFs</button>
-        <p class="empty">No PDFs yet.</p>
+        <button id="upload" class="primary">Upload PDFs</button>
+        <input id="file-picker" type="file" accept="application/pdf,.pdf" multiple hidden>
+        <p id="upload-status" class="note" role="status" hidden></p>
+        <p id="docs-empty" class="empty">No PDFs yet.</p>
+        <ul id="documents" class="documents"></ul>
       </section>
       <section class="panel grow">
         <h2>Chats</h2>

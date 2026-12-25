@@ -1,17 +1,19 @@
+import asyncio
+import hashlib
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import storage
+from app import files, storage
 from app.config import get_settings
 from app.logging_setup import setup_logging
 from app.request_log import RequestLogMiddleware
-from app.routers import auth
+from app.routers import auth, documents
 
 settings = get_settings()
 setup_logging()
@@ -28,12 +30,34 @@ PAGE_HEADERS = {
 }
 
 
+class RevalidatedStaticFiles(StaticFiles):
+    """Static files (app.js, app.css) that the browser must re-check before each use.
+
+    Without this, a browser may keep using an old app.js after the code changes, so new buttons do nothing.
+    "no-cache" still lets it keep a copy: it asks "changed?" (with the file's ETag) and gets a tiny 304 if not.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Runs once when the server starts: open the database connections and create the tables.
     await storage.connect()
+    await files.connect()  # PDF storage (Backblaze B2); without its settings, uploads are off
+    stop_worker, worker_task = asyncio.Event(), None
+    if settings.run_worker_in_api:
+        from app import worker  # only needed in this mode
+
+        worker_task = asyncio.create_task(worker.run(stop_worker))
     yield  # the app serves requests while paused here
-    # Runs once when the server stops.
+    # Runs once when the server stops: let the worker finish the PDF it is on, then close the connections.
+    if worker_task is not None:
+        stop_worker.set()
+        await asyncio.gather(worker_task, return_exceptions=True)
     await storage.disconnect()
 
 
@@ -50,12 +74,26 @@ app.add_middleware(
 # Added last, so it runs first and its log line covers the whole request.
 app.add_middleware(RequestLogMiddleware)
 app.include_router(auth.router)
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.include_router(documents.router)
+app.mount("/static", RevalidatedStaticFiles(directory=STATIC_DIR), name="static")
+
+
+def _versioned(name: str) -> str:
+    """/static/app.js?v=<first 10 characters of its hash>: the URL changes whenever the file's content changes.
+
+    A browser that cached an older app.js sees a new URL, so it must fetch the new file. This is called
+    cache busting. (The page itself is never cached, so it always carries the current URLs.)
+    """
+    digest = hashlib.sha256((STATIC_DIR / name).read_bytes()).hexdigest()[:10]
+    return f"/static/{name}?v={digest}"
 
 
 @app.get("/", include_in_schema=False)
 def web_page():
-    return FileResponse(STATIC_DIR / "index.html", headers=PAGE_HEADERS)
+    page = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    for name in ("app.js", "app.css"):
+        page = page.replace(f'"/static/{name}"', f'"{_versioned(name)}"')
+    return HTMLResponse(page, headers=PAGE_HEADERS)
 
 
 @app.get("/health", tags=["system"])

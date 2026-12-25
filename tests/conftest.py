@@ -1,4 +1,5 @@
-"""The tests use the real Postgres and Redis from docker-compose.yml, but a separate database. Google is not called."""
+"""The tests use the real Postgres and Redis from docker-compose.yml, but a separate database.
+Google is not called, and PDF files go to an in-memory store, never to the real B2 bucket."""
 
 import os
 
@@ -10,6 +11,8 @@ os.environ.update(
     REDIS_URL=os.environ.get("TEST_REDIS_URL", "redis://localhost:6380/1"),
     GOOGLE_CLIENT_ID="",
     GOOGLE_CLIENT_SECRET="",
+    S3_BUCKET="",  # so the app never builds the real B2 store, even if .env has the settings
+    RUN_WORKER_IN_API="false",  # tests run the worker's steps themselves, one at a time
 )
 
 import secrets  # noqa: E402
@@ -19,7 +22,7 @@ import asyncpg  # noqa: E402
 import httpx2  # noqa: E402
 import pytest_asyncio  # noqa: E402
 
-from app import storage  # noqa: E402
+from app import files, storage  # noqa: E402
 from app.auth import SESSION_COOKIE, hash_secret  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.main import app  # noqa: E402
@@ -36,7 +39,9 @@ async def db():
     await storage.connect()
     await storage.postgres().execute("TRUNCATE users RESTART IDENTITY CASCADE")
     await storage.cache().flushdb()
+    files.use(files.MemoryStore())
     yield storage.postgres()
+    files.use(None)
     await storage.disconnect()
 
 

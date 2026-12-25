@@ -7,3 +7,6 @@ asyncpg==0.32.0
 authlib==1.9.12
 httpx2==2.18.1
 itsdangerous==2.2.0
+boto3==1.45.8
+python-multipart==0.0.37  # lets FastAPI read file uploads (multipart/form-data)
+pymupdf==2.3  # opens and reads PDFs. AGPL licence: fine for this open-source app; closed-source use needs a paid licence

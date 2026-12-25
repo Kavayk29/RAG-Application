@@ -7,7 +7,7 @@ from authlib.integrations.starlette_client import OAuth, OAuthError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 
-from app import storage
+from app import files, storage
 from app.auth import clear_cookie, end_session, get_current_user, get_optional_user, start_session
 from app.config import get_settings
 from app.models import Me, User
@@ -81,10 +81,30 @@ async def me(user: User | None = Depends(get_optional_user)) -> Me:
 async def delete_account(response: Response, user: User = Depends(get_current_user)) -> None:
     """Delete the account and everything in it, and log out every device.
 
-    Order matters: sessions first, so no device can act while the data is being deleted.
-    From Phase 2, the user's PDF files in R2 are deleted here too, before the user row.
+    Order matters:
+    1. PDF files in storage. If this fails, nothing else has changed yet, so the user is still logged in and can
+       try again. (Deleting the rows first would lose the only record of which files to delete.)
+    2. Sessions, so no device can act while the rest is deleted.
+    3. The user row. ON DELETE CASCADE removes their documents, chunks and chats.
+    4. The files once more: an upload that was still running during step 1 may have stored one since.
     """
+    prefix = files.user_prefix(user.id)
+    if files.enabled():
+        try:
+            removed = await files.delete_prefix(prefix)
+        except Exception:
+            logger.exception("account delete: removing files failed")
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "Couldn't delete your PDFs. Nothing was deleted; please try again."
+            ) from None
+    else:
+        removed = 0
     sessions = await storage.delete_all_sessions(user.id)
     await storage.delete_user(user.id)
     clear_cookie(response)
-    logger.info("account deleted", extra={"sessions_ended": sessions})
+    if files.enabled():
+        try:
+            removed += await files.delete_prefix(prefix)
+        except Exception:  # the account is already gone; leave a line to find the leftover files by
+            logger.exception("account delete: second file sweep failed", extra={"prefix": prefix})
+    logger.info("account deleted", extra={"sessions_ended": sessions, "file_versions_removed": removed})
