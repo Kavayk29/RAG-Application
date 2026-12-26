@@ -1,7 +1,8 @@
 """The ingestion worker: takes uploaded PDFs off the queue and processes them in the background.
 
-Phase 2: download the PDF from storage, open it with PyMuPDF, check it, count its pages, mark it ready.
-Phase 3 adds reading the text and cutting it into chunks; Phase 4 adds embeddings.
+Phase 2: download the PDF from storage, open it with PyMuPDF, check it, mark it ready.
+Phase 3: parse it into clean Markdown pages (app/parsing.py), cut those into chunks (app/chunking.py), save them.
+Phase 4 adds embeddings.
 
 The queue is the documents table (status 'queued'). Any number of workers can run at once: claim_document()
 uses SKIP LOCKED, so each PDF is taken by exactly one of them.
@@ -15,7 +16,7 @@ import time
 
 import pymupdf
 
-from app import files, storage
+from app import chunking, files, parsing, storage
 from app.config import get_settings
 from app.logging_setup import request_context
 
@@ -27,8 +28,8 @@ class BadPdf(Exception):
     """A problem with the PDF itself. Trying again won't help, so it fails at once with this message for the user."""
 
 
-def inspect_pdf(data: bytes) -> int:
-    """Open the PDF and return its page count, or raise BadPdf saying what is wrong.
+def read_pdf(data: bytes) -> parsing.ParsedDocument:
+    """Open the PDF, check it and parse it into clean Markdown pages, or raise BadPdf saying what is wrong.
 
     PyMuPDF is not async and parsing is CPU work, so this runs in a worker thread (asyncio.to_thread).
     """
@@ -40,11 +41,16 @@ def inspect_pdf(data: bytes) -> int:
         if pdf.needs_pass:
             raise BadPdf("This PDF is password-protected. Remove the password and upload it again.")
         pages = pdf.page_count
-    if pages == 0:
-        raise BadPdf("This PDF has no pages.")
-    if pages > settings.max_pdf_pages:
-        raise BadPdf(f"This PDF has {pages} pages. The limit is {settings.max_pdf_pages}.")
-    return pages
+        if pages == 0:
+            raise BadPdf("This PDF has no pages.")
+        if pages > settings.max_pdf_pages:
+            raise BadPdf(f"This PDF has {pages} pages. The limit is {settings.max_pdf_pages}.")
+        parsed = parsing.parse_pdf(pdf)
+    if parsed.characters == 0 or len(parsed.scanned_pages) == pages:
+        if parsed.scanned_pages:
+            raise BadPdf("This PDF is a scan, so it has no text we can read. Scanned PDFs aren't supported yet.")
+        raise BadPdf("This PDF has no text in it.")
+    return parsed
 
 
 async def process_next() -> bool:
@@ -57,11 +63,25 @@ async def process_next() -> bool:
     started = time.perf_counter()
     try:
         data = await files.get(job["storage_key"])
-        pages = await asyncio.to_thread(inspect_pdf, data)
-        await storage.finish_document(job["id"], pages)
+        parsed = await asyncio.to_thread(read_pdf, data)
+        chunks = await asyncio.to_thread(chunking.chunk_document, parsed.pages)
+        saved = await storage.finish_document(
+            job["id"], len(parsed.pages), parsed.scanned_pages, parsing.PARSER_VERSION, chunks
+        )
+        if not saved:  # deleted by the user while we worked: nothing to save
+            return True
         logger.info(
             "document ready",
-            extra={"document_id": job["id"], "pages": pages, "duration_ms": round((time.perf_counter() - started) * 1000)},
+            extra={
+                "document_id": job["id"],
+                "pages": len(parsed.pages),
+                "chunks": len(chunks),
+                "tokens": sum(chunk.token_count for chunk in chunks),
+                "characters": parsed.characters,
+                "scanned_pages": len(parsed.scanned_pages),
+                "headers_removed": len(parsed.removed_lines),
+                "duration_ms": round((time.perf_counter() - started) * 1000),
+            },
         )
     except BadPdf as problem:
         await storage.fail_document(job["id"], str(problem))

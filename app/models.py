@@ -33,5 +33,7 @@ class Document(BaseModel):
     size_bytes: int
     status: Literal["uploading", "queued", "processing", "ready", "failed"]
     pages: int | None  # known once the worker has opened it
+    scanned_pages: list[int] = []  # pages that are scans and could not be read (no OCR yet)
+    chunk_count: int | None = None  # how many chunks it was cut into, once ready
     error: str | None  # why it failed, in words the user can act on
     created_at: datetime

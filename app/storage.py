@@ -6,6 +6,7 @@ Redis holds short-lived data: login sessions now; live answers later.
 """
 
 import logging
+from typing import TYPE_CHECKING
 
 import asyncpg
 import redis.asyncio as redis
@@ -15,6 +16,9 @@ from redis.backoff import ConstantBackoff
 from app.config import get_settings
 from app.files import document_key
 from app.models import Document, Session, User
+
+if TYPE_CHECKING:  # only for type hints: chunking imports parsing, which loads the PDF libraries
+    from app.chunking import Chunk
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -68,6 +72,29 @@ CREATE INDEX IF NOT EXISTS documents_waiting ON documents (created_at) WHERE sta
 -- so new columns are added here, each only if missing. (A small, hand-written migration.)
 -- available_at: a PDF that failed for a passing reason (storage briefly down) waits until then before its next try.
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS available_at TIMESTAMPTZ NOT NULL DEFAULT now();
+-- scanned_pages: page numbers that are scans (an image, no text) and could not be read without OCR.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS scanned_pages INTEGER[] NOT NULL DEFAULT '{}';
+-- parser_version: which parser read this PDF, so we know which ones to parse again after an improvement.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS parser_version TEXT;
+-- chunk_count: how many chunks the worker cut this PDF into, shown in the sidebar.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS chunk_count INTEGER;
+
+-- The pieces of each PDF that search will look through. Phase 4 adds an embedding column to this table,
+-- so a chunk's text, pages and vector live in one row and one query can search them and filter by user.
+CREATE TABLE IF NOT EXISTS chunks (
+    id           BIGSERIAL PRIMARY KEY,
+    document_id  INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,  -- PDF deleted: its chunks go too
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,  -- search only ever looks at one user's chunks
+    position     INTEGER NOT NULL,  -- 1, 2, 3... in reading order
+    page_start   INTEGER NOT NULL,  -- the pages it covers, for citations
+    page_end     INTEGER NOT NULL,
+    heading_path TEXT    NOT NULL DEFAULT '',  -- "Acme Report > 3 Refunds"
+    text         TEXT    NOT NULL,  -- heading path + Markdown body: what is searched and sent to Gemini
+    token_count  INTEGER NOT NULL,  -- for fitting chunks into the prompt's token budget
+    CHECK (page_start <= page_end),
+    -- One chunk per position in a PDF. Its index also serves "all chunks of this PDF, in order".
+    UNIQUE (document_id, position)
+);
 -- processing_started_at: when the worker took it, so a PDF left "processing" by a crashed worker can be found.
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS processing_started_at TIMESTAMPTZ;
 """
@@ -129,7 +156,7 @@ async def delete_user(user_id: int) -> bool:
 
 # ---------- Documents: Postgres ----------
 
-DOCUMENT_COLUMNS = "id, filename, size_bytes, status, pages, error, created_at"
+DOCUMENT_COLUMNS = "id, filename, size_bytes, status, pages, scanned_pages, chunk_count, error, created_at"
 
 
 class TooManyDocuments(Exception):
@@ -226,12 +253,44 @@ async def claim_document() -> asyncpg.Record | None:
     )
 
 
-async def finish_document(document_id: int, pages: int) -> None:
-    # "AND status = 'processing'": if the user deleted the PDF meanwhile, there is no row and nothing happens.
-    await _pg_pool.execute(
-        "UPDATE documents SET status = 'ready', pages = $2, error = NULL WHERE id = $1 AND status = 'processing'",
-        document_id, pages,
-    )
+CHUNK_COLUMNS = ["document_id", "user_id", "position", "page_start", "page_end", "heading_path", "text", "token_count"]
+
+
+async def finish_document(
+    document_id: int, pages: int, scanned_pages: list[int], parser_version: str, chunks: list["Chunk"]
+) -> bool:
+    """Save a processed PDF: replace its chunks and mark it ready, all in one transaction.
+
+    All or nothing: a crash half-way leaves the old state, never half the chunks. Old chunks are deleted first,
+    so processing the same PDF again (a retry, a parser upgrade) never makes duplicates.
+    Returns False if the PDF was deleted (or taken away) meanwhile: then nothing is saved.
+    """
+    async with _pg_pool.acquire() as conn, conn.transaction():
+        # Lock the row, so a delete can't land between our checks and our writes.
+        user_id = await conn.fetchval(
+            "SELECT user_id FROM documents WHERE id = $1 AND status = 'processing' FOR UPDATE", document_id
+        )
+        if user_id is None:
+            return False
+        await conn.execute("DELETE FROM chunks WHERE document_id = $1", document_id)
+        # COPY: one bulk write, much faster than one INSERT per chunk.
+        await conn.copy_records_to_table(
+            "chunks",
+            columns=CHUNK_COLUMNS,
+            records=[
+                (document_id, user_id, c.position, c.page_start, c.page_end, c.heading_path, c.text, c.token_count)
+                for c in chunks
+            ],
+        )
+        await conn.execute(
+            """
+            UPDATE documents SET status = 'ready', pages = $2, scanned_pages = $3, parser_version = $4,
+                                 chunk_count = $5, error = NULL
+            WHERE id = $1
+            """,
+            document_id, pages, scanned_pages, parser_version, len(chunks),
+        )
+    return True
 
 
 async def fail_document(document_id: int, error: str) -> None:

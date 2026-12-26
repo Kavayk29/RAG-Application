@@ -1,4 +1,4 @@
-"""Phase 2: the ingestion worker. Each test uploads through the API, then runs the worker's steps directly."""
+"""The ingestion worker. Each test uploads through the API, then runs the worker's steps directly."""
 
 import pymupdf
 
@@ -10,7 +10,7 @@ from tests.conftest import client_with, log_in
 def make_pdf(pages: int = 2, password: str | None = None) -> bytes:
     pdf = pymupdf.open()
     for number in range(pages):
-        pdf.new_page().insert_text((72, 72), f"Page {number + 1}")
+        pdf.new_page().insert_text((72, 72), f"This is the text of page {number + 1}.")
     if password:
         return pdf.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw=password, owner_pw=password + "!")
     return pdf.tobytes()
@@ -95,7 +95,7 @@ async def test_a_pdf_deleted_while_processing_is_simply_skipped(user, db):
     document_id = await upload(user, make_pdf())
     job = await storage.claim_document()
     await db.execute("DELETE FROM documents WHERE id = $1", document_id)
-    await storage.finish_document(job["id"], 2)  # no row, no error
+    assert await storage.finish_document(job["id"], 2, [], "test", []) is False  # no row: nothing saved
     assert not await storage.document_exists(document_id)
 
 

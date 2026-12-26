@@ -70,7 +70,9 @@ code { font: 14px/1.5 ui-monospace, Consolas, monospace; background: light-dark(
 .documents .remove { min-height: 28px; padding: 0 8px; font-size: 13px; opacity: 0; }
 .documents li:hover .remove, .documents li:focus-within .remove, .documents .remove.sure { opacity: 1; }
 .documents .why { flex-basis: 100%; margin: 0; font-size: 13px; color: var(--error); }
-.documents li:has(.why) { flex-wrap: wrap; }
+.documents .why.warn { color: var(--muted); }
+.documents .meta { flex-basis: 100%; margin: 0; font-size: 12px; color: var(--muted); }
+.documents li:has(.why), .documents li:has(.meta) { flex-wrap: wrap; }
 @media (hover: none) { .documents .remove { opacity: 1; } }  /* touch screens have no hover */
 @media (max-width: 760px) {
   #app { grid-template-columns: minmax(0, 1fr); }

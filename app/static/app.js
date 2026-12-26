@@ -102,7 +102,7 @@ function documentRow(doc) {
   const name = document.createElement("span");
   name.className = "name";
   name.textContent = doc.filename;
-  name.title = doc.pages ? `${doc.filename} · ${doc.pages} pages` : doc.filename;
+  name.title = doc.filename;
   const badge = document.createElement("span");
   badge.className = `badge ${doc.status}`;
   badge.textContent = STATUS_TEXT[doc.status];
@@ -112,10 +112,22 @@ function documentRow(doc) {
   remove.setAttribute("aria-label", `Delete ${doc.filename}`);
   remove.onclick = () => deleteDocument(doc, remove);
   row.append(name, badge, remove);
-  if (doc.status === "failed" && doc.error) {
+  if (doc.status === "ready" && doc.pages) {
+    const meta = document.createElement("p");
+    meta.className = "meta";
+    const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    meta.textContent = `${plural(doc.pages, "page")} · ${plural(doc.chunk_count ?? 0, "chunk")}`;
+    row.append(meta);
+  }
+  const scanned = doc.scanned_pages ?? [];
+  const note = doc.status === "failed" ? doc.error
+    : doc.status === "ready" && scanned.length
+      ? `${scanned.length === 1 ? "Page" : "Pages"} ${scanned.join(", ")} ${scanned.length === 1 ? "is a scan" : "are scans"} and couldn't be read.`
+      : null;
+  if (note) {
     const why = document.createElement("p");
-    why.className = "why";
-    why.textContent = doc.error;
+    why.className = doc.status === "failed" ? "why" : "why warn";
+    why.textContent = note;
     row.append(why);
   }
   return row;
