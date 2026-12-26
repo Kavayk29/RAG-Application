@@ -13,7 +13,7 @@ from app import embeddings, files, storage
 from app.config import get_settings
 from app.logging_setup import setup_logging
 from app.request_log import RequestLogMiddleware
-from app.routers import auth, documents
+from app.routers import auth, chats, documents
 
 settings = get_settings()
 setup_logging()
@@ -76,6 +76,7 @@ app.add_middleware(
 app.add_middleware(RequestLogMiddleware)
 app.include_router(auth.router)
 app.include_router(documents.router)
+app.include_router(chats.router)
 app.mount("/static", RevalidatedStaticFiles(directory=STATIC_DIR), name="static")
 
 

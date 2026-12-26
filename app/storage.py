@@ -1,10 +1,11 @@
 """All database access.
 
-Postgres is the permanent record: users and documents (facts about each PDF) now; chunks, vectors and chats
-in later phases. The PDF files themselves are in object storage (see files.py).
+Postgres is the permanent record: users, documents (facts about each PDF), chunks with their vectors,
+and chats with their messages. The PDF files themselves are in object storage (see files.py).
 Redis holds short-lived data: login sessions now; live answers later.
 """
 
+import json
 import logging
 from typing import TYPE_CHECKING
 
@@ -17,7 +18,7 @@ from redis.backoff import ConstantBackoff
 
 from app.config import get_settings
 from app.files import document_key
-from app.models import Document, Session, User
+from app.models import Chat, Citation, Document, Message, Session, User
 
 if TYPE_CHECKING:  # only for type hints: chunking imports parsing, which loads the PDF libraries
     from app.chunking import Chunk
@@ -109,6 +110,33 @@ CREATE INDEX IF NOT EXISTS chunks_embedding ON chunks USING hnsw (embedding vect
 CREATE INDEX IF NOT EXISTS chunks_user ON chunks (user_id);
 -- processing_started_at: when the worker took it, so a PDF left "processing" by a crashed worker can be found.
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS processing_started_at TIMESTAMPTZ;
+
+-- Phase 5: conversations. One chat has many messages (one-to-many), so they are two tables:
+-- the sidebar reads only the small chats table, and a new message is one small INSERT.
+CREATE TABLE IF NOT EXISTS chats (
+    id         SERIAL PRIMARY KEY,
+    user_id    INTEGER     NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title      TEXT        NOT NULL DEFAULT 'New chat',  -- set from the first question
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()  -- last message; sorts the sidebar and drives the 30-day cleanup
+);
+-- "This user's chats, most recent first" reads straight from this index, already in order.
+CREATE INDEX IF NOT EXISTS chats_user ON chats (user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id         BIGSERIAL PRIMARY KEY,
+    chat_id    INTEGER     NOT NULL REFERENCES chats(id) ON DELETE CASCADE,  -- chat deleted: its messages go too
+    role       TEXT        NOT NULL CHECK (role IN ('user', 'assistant')),  -- who wrote it: the person or Gemini
+    content    TEXT        NOT NULL,
+    -- Answers only: where each [n] came from. A copy of filename and pages, not just chunk ids,
+    -- so an old answer still shows its sources after the PDF is deleted.
+    citations  JSONB       NOT NULL DEFAULT '[]',
+    -- streaming: the answer is still being written; failed: it stopped part way. Questions are always done.
+    status     TEXT        NOT NULL DEFAULT 'done' CHECK (status IN ('streaming', 'done', 'failed')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Opening a chat reads its messages in order from this index; no separate sort step.
+CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id, created_at, id);
 """
 
 
@@ -454,3 +482,75 @@ async def delete_all_sessions(user_id: int) -> int:
     deleted = await _redis.delete(*keys) if keys else 0
     await _redis.delete(_user_sessions_key(user_id))
     return deleted
+
+
+# ---------- Chats and messages: Postgres ----------
+# Messages have no user_id of their own: they belong to a chat, and the chat belongs to a user.
+# So every read checks the chat's user_id first, and one user can never see another's messages.
+
+CHAT_COLUMNS = "id, title, created_at, updated_at"
+MESSAGE_COLUMNS = "id, role, content, citations, status, created_at"
+
+
+def _message(row: asyncpg.Record) -> Message:
+    citations = json.loads(row["citations"])  # asyncpg hands JSONB over as text
+    return Message(**{**dict(row), "citations": [Citation(**c) for c in citations]})
+
+
+async def create_chat(user_id: int, title: str = "New chat") -> Chat:
+    row = await _pg_pool.fetchrow(
+        f"INSERT INTO chats (user_id, title) VALUES ($1, $2) RETURNING {CHAT_COLUMNS}", user_id, title
+    )
+    return Chat(**row)
+
+
+async def list_chats(user_id: int) -> list[Chat]:
+    """The user's chats, most recently used first."""
+    rows = await _pg_pool.fetch(
+        f"SELECT {CHAT_COLUMNS} FROM chats WHERE user_id = $1 ORDER BY updated_at DESC, id DESC", user_id
+    )
+    return [Chat(**row) for row in rows]
+
+
+async def get_chat(user_id: int, chat_id: int) -> Chat | None:
+    """None if the chat doesn't exist or belongs to someone else."""
+    row = await _pg_pool.fetchrow(
+        f"SELECT {CHAT_COLUMNS} FROM chats WHERE id = $1 AND user_id = $2", chat_id, user_id
+    )
+    return Chat(**row) if row else None
+
+
+async def list_messages(user_id: int, chat_id: int) -> list[Message]:
+    """The chat's messages, oldest first. Empty if the chat isn't this user's."""
+    rows = await _pg_pool.fetch(
+        f"""
+        SELECT {", ".join("m." + c for c in MESSAGE_COLUMNS.split(", "))}
+        FROM messages m JOIN chats c ON c.id = m.chat_id
+        WHERE m.chat_id = $1 AND c.user_id = $2
+        ORDER BY m.created_at, m.id
+        """,
+        chat_id, user_id,
+    )
+    return [_message(row) for row in rows]
+
+
+async def add_message(
+    chat_id: int, role: str, content: str, status: str = "done", citations: list[Citation] | None = None
+) -> Message:
+    """Add a message and mark the chat as just used, in one transaction. The caller has checked the chat is theirs."""
+    async with _pg_pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            f"""
+            INSERT INTO messages (chat_id, role, content, status, citations) VALUES ($1, $2, $3, $4, $5)
+            RETURNING {MESSAGE_COLUMNS}
+            """,
+            chat_id, role, content, status, json.dumps([c.model_dump() for c in citations or []]),
+        )
+        await conn.execute("UPDATE chats SET updated_at = now() WHERE id = $1", chat_id)
+    return _message(row)
+
+
+async def delete_chat(user_id: int, chat_id: int) -> bool:
+    """Delete the chat; its messages go with it, by cascade. False if it wasn't this user's."""
+    result = await _pg_pool.execute("DELETE FROM chats WHERE id = $1 AND user_id = $2", chat_id, user_id)
+    return result != "DELETE 0"

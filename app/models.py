@@ -37,3 +37,41 @@ class Document(BaseModel):
     chunk_count: int | None = None  # how many chunks it was cut into, once ready
     error: str | None  # why it failed, in words the user can act on
     created_at: datetime
+
+
+class Citation(BaseModel):
+    """Where one [n] in an answer came from. Copied into the message, so it outlives the PDF."""
+
+    n: int  # the number used in the answer: [1], [2]...
+    chunk_id: int
+    document_id: int
+    filename: str
+    page_start: int
+    page_end: int
+
+
+class Message(BaseModel):
+    """One question or one answer in a chat."""
+
+    id: int
+    role: Literal["user", "assistant"]  # who wrote it: the person, or Gemini
+    content: str
+    citations: list[Citation] = []  # answers only
+    status: Literal["streaming", "done", "failed"]
+    created_at: datetime
+
+
+class Chat(BaseModel):
+    """One conversation, as the sidebar shows it."""
+
+    id: int
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ChatWithMessages(BaseModel):
+    """What opening a chat returns."""
+
+    chat: Chat
+    messages: list[Message]
