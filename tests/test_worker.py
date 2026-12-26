@@ -95,7 +95,7 @@ async def test_a_pdf_deleted_while_processing_is_simply_skipped(user, db):
     document_id = await upload(user, make_pdf())
     job = await storage.claim_document()
     await db.execute("DELETE FROM documents WHERE id = $1", document_id)
-    assert await storage.finish_document(job["id"], 2, [], "test", []) is False  # no row: nothing saved
+    assert await storage.finish_document(job["id"], 2, [], "test", [], [], "fake/768") is False  # no row: nothing saved
     assert not await storage.document_exists(document_id)
 
 

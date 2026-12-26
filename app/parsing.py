@@ -6,6 +6,10 @@ Markdown tables, lists and bold. Our code then:
   2. removes headers and footers: lines that repeat at the top or bottom of most pages,
   3. flags scanned pages (an image but almost no text), which need OCR to be read.
 
+Why we repair headings: PyMuPDF4LLM returns an EMPTY heading ("## ") when the heading contains a ligature
+("Office", "Profit"; PDFs often store "ffi" and "fi" as one glyph). It tells us where each heading box is, so we
+read the text inside that box again ourselves.
+
 Why we remove headers and footers ourselves: PyMuPDF4LLM's own option (header=False, footer=False) also
 dropped real one-line content in our tests. Losing text silently is worse than keeping a footer, so we only
 remove a line when it repeats across pages.
@@ -122,6 +126,28 @@ def remove_headers_and_footers(pages: list[str]) -> tuple[list[str], list[str]]:
     return result, sorted(set(removed))
 
 
+EMPTY_HEADING = re.compile(r"^\s*(#{1,6})\s*$")
+
+
+def repair_empty_headings(page: pymupdf.Page, chunk: dict) -> str:
+    """Fill headings the library left empty, by reading the text inside each heading's box.
+
+    Each layout box has a class and `pos`, its (start, end) in the page's Markdown. We go from the end of the
+    text backwards, so replacing one heading never shifts the positions of the ones before it.
+    """
+    text = chunk["text"]
+    boxes = [b for b in chunk.get("page_boxes", []) if b.get("class") in ("title", "section-header") and b.get("pos")]
+    for box in sorted(boxes, key=lambda b: b["pos"][0], reverse=True):
+        start, end = box["pos"]
+        empty = EMPTY_HEADING.match(text[start:end])
+        if not empty:
+            continue
+        words = " ".join(page.get_text("text", clip=pymupdf.Rect(box["bbox"])).split())
+        if words:
+            text = f"{text[:start]}{empty.group(1)} {words}\n\n{text[end:]}"
+    return text
+
+
 def parse_pdf(pdf: pymupdf.Document) -> ParsedDocument:
     """Parse an open PDF into clean Markdown pages. CPU work: call it through asyncio.to_thread."""
     chunks = pymupdf4llm.to_markdown(
@@ -131,7 +157,7 @@ def parse_pdf(pdf: pymupdf.Document) -> ParsedDocument:
         footer=True,
         use_ocr=False,  # scanned pages are flagged, not read, for now
     )
-    texts = [clean_text(chunk["text"]) for chunk in chunks]
+    texts = [clean_text(repair_empty_headings(pdf[i], chunk)) for i, chunk in enumerate(chunks)]
     texts, removed = remove_headers_and_footers(texts)
     pages = []
     for number, text in enumerate(texts, start=1):

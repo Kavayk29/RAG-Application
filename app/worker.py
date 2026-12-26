@@ -1,8 +1,8 @@
 """The ingestion worker: takes uploaded PDFs off the queue and processes them in the background.
 
 Phase 2: download the PDF from storage, open it with PyMuPDF, check it, mark it ready.
-Phase 3: parse it into clean Markdown pages (app/parsing.py), cut those into chunks (app/chunking.py), save them.
-Phase 4 adds embeddings.
+Phase 3: parse it into clean Markdown pages (app/parsing.py), cut those into chunks (app/chunking.py).
+Phase 4: embed each chunk with Gemini (app/embeddings.py), then save chunks and vectors together.
 
 The queue is the documents table (status 'queued'). Any number of workers can run at once: claim_document()
 uses SKIP LOCKED, so each PDF is taken by exactly one of them.
@@ -16,7 +16,7 @@ import time
 
 import pymupdf
 
-from app import chunking, files, parsing, storage
+from app import chunking, embeddings, files, parsing, storage
 from app.config import get_settings
 from app.logging_setup import request_context
 
@@ -65,8 +65,12 @@ async def process_next() -> bool:
         data = await files.get(job["storage_key"])
         parsed = await asyncio.to_thread(read_pdf, data)
         chunks = await asyncio.to_thread(chunking.chunk_document, parsed.pages)
+        # A Gemini error here (a 429 rate limit, a timeout) is a passing problem: nothing is saved, and the
+        # except Exception below sends the PDF back to the queue to try again later.
+        vectors = await embeddings.embed_documents(chunks, on_batch=lambda done: storage.touch_document(job["id"]))
         saved = await storage.finish_document(
-            job["id"], len(parsed.pages), parsed.scanned_pages, parsing.PARSER_VERSION, chunks
+            job["id"], len(parsed.pages), parsed.scanned_pages, parsing.PARSER_VERSION,
+            chunks, vectors, embeddings.model_name(),
         )
         if not saved:  # deleted by the user while we worked: nothing to save
             return True
@@ -164,6 +168,9 @@ async def run(stop: asyncio.Event) -> None:
     if not files.enabled():
         logger.warning("worker not started: file storage is not set up")
         return
+    if not embeddings.enabled():
+        logger.warning("worker not started: no GEMINI_API_KEY, so chunks can't be embedded")
+        return
     logger.info("worker started", extra={"concurrency": settings.worker_concurrency})
     loops = [_job_loop(stop) for _ in range(settings.worker_concurrency)] + [_cleanup_loop(stop)]
     await asyncio.gather(*loops)
@@ -177,6 +184,7 @@ async def _main() -> None:
     setup_logging()
     await storage.connect()
     await files.connect()
+    embeddings.connect()
     stop = asyncio.Event()
     try:
         await run(stop)

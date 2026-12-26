@@ -13,6 +13,7 @@ os.environ.update(
     GOOGLE_CLIENT_SECRET="",
     S3_BUCKET="",  # so the app never builds the real B2 store, even if .env has the settings
     RUN_WORKER_IN_API="false",  # tests run the worker's steps themselves, one at a time
+    GEMINI_API_KEY="",  # tests never call Gemini: they use FakeEmbedder
 )
 
 import secrets  # noqa: E402
@@ -22,7 +23,7 @@ import asyncpg  # noqa: E402
 import httpx2  # noqa: E402
 import pytest_asyncio  # noqa: E402
 
-from app import files, storage  # noqa: E402
+from app import embeddings, files, storage  # noqa: E402
 from app.auth import SESSION_COOKIE, hash_secret  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.main import app  # noqa: E402
@@ -40,8 +41,10 @@ async def db():
     await storage.postgres().execute("TRUNCATE users RESTART IDENTITY CASCADE")
     await storage.cache().flushdb()
     files.use(files.MemoryStore())
+    embeddings.use(embeddings.FakeEmbedder())
     yield storage.postgres()
     files.use(None)
+    embeddings.use(None)
     await storage.disconnect()
 
 

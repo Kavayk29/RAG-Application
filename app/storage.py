@@ -9,6 +9,8 @@ import logging
 from typing import TYPE_CHECKING
 
 import asyncpg
+import numpy as np
+from pgvector.asyncpg import register_vector
 import redis.asyncio as redis
 from redis.asyncio.retry import Retry
 from redis.backoff import ConstantBackoff
@@ -95,6 +97,16 @@ CREATE TABLE IF NOT EXISTS chunks (
     -- One chunk per position in a PDF. Its index also serves "all chunks of this PDF, in order".
     UNIQUE (document_id, position)
 );
+-- Phase 4: each chunk's meaning as 768 numbers (gemini-embedding-2), saved in the same row as its text.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS embedding vector(768);
+-- Which model made the vector: vectors from different models can't be compared, so a model change
+-- shows exactly which chunks need embedding again.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS embedding_model TEXT;
+-- HNSW: a graph over the vectors, so "nearest chunks to this question" takes milliseconds instead of
+-- comparing the question with every chunk. vector_cosine_ops: distance is measured by angle (cosine).
+CREATE INDEX IF NOT EXISTS chunks_embedding ON chunks USING hnsw (embedding vector_cosine_ops);
+-- Search always filters by user; this index lets Postgres find one user's chunks fast.
+CREATE INDEX IF NOT EXISTS chunks_user ON chunks (user_id);
 -- processing_started_at: when the worker took it, so a PDF left "processing" by a crashed worker can be found.
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS processing_started_at TIMESTAMPTZ;
 """
@@ -107,11 +119,17 @@ async def connect() -> None:
     global _redis, _pg_pool
     _redis = redis.from_url(settings.redis_url, decode_responses=True, **REDIS_LIMITS)
     await _redis.ping()  # fail fast if Redis is not reachable
-    _pg_pool = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=10)
-    async with _pg_pool.acquire() as conn, conn.transaction():
-        # Several servers may start together, so only one of them at a time sets up the tables.
-        await conn.execute("SELECT pg_advisory_xact_lock(7231)")
-        await conn.execute(CREATE_TABLES_SQL)
+    # Tables first, on a plain connection: the pool's connections need the vector type to exist already.
+    setup = await asyncpg.connect(settings.database_url)
+    try:
+        async with setup.transaction():
+            # Several servers may start together, so only one of them at a time sets up the tables.
+            await setup.execute("SELECT pg_advisory_xact_lock(7231)")
+            await setup.execute(CREATE_TABLES_SQL)
+    finally:
+        await setup.close()
+    # init: every connection learns to send and receive vectors as Python number arrays.
+    _pg_pool = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=10, init=register_vector)
 
 
 async def disconnect() -> None:
@@ -253,13 +271,22 @@ async def claim_document() -> asyncpg.Record | None:
     )
 
 
-CHUNK_COLUMNS = ["document_id", "user_id", "position", "page_start", "page_end", "heading_path", "text", "token_count"]
+CHUNK_COLUMNS = [
+    "document_id", "user_id", "position", "page_start", "page_end", "heading_path", "text", "token_count",
+    "embedding", "embedding_model",
+]
 
 
 async def finish_document(
-    document_id: int, pages: int, scanned_pages: list[int], parser_version: str, chunks: list["Chunk"]
+    document_id: int,
+    pages: int,
+    scanned_pages: list[int],
+    parser_version: str,
+    chunks: list["Chunk"],
+    embeddings: list[list[float]],
+    embedding_model: str,
 ) -> bool:
-    """Save a processed PDF: replace its chunks and mark it ready, all in one transaction.
+    """Save a processed PDF: replace its chunks (text and vector together) and mark it ready, in one transaction.
 
     All or nothing: a crash half-way leaves the old state, never half the chunks. Old chunks are deleted first,
     so processing the same PDF again (a retry, a parser upgrade) never makes duplicates.
@@ -278,8 +305,11 @@ async def finish_document(
             "chunks",
             columns=CHUNK_COLUMNS,
             records=[
-                (document_id, user_id, c.position, c.page_start, c.page_end, c.heading_path, c.text, c.token_count)
-                for c in chunks
+                (
+                    document_id, user_id, c.position, c.page_start, c.page_end, c.heading_path, c.text,
+                    c.token_count, np.asarray(vector, dtype=np.float32), embedding_model,
+                )
+                for c, vector in zip(chunks, embeddings, strict=True)
             ],
         )
         await conn.execute(
@@ -291,6 +321,38 @@ async def finish_document(
             document_id, pages, scanned_pages, parser_version, len(chunks),
         )
     return True
+
+
+async def touch_document(document_id: int) -> None:
+    """Heartbeat: "still working on it". A big PDF can take minutes to embed on the free tier; without this,
+    lost-job recovery would think the worker had crashed and hand the PDF to another worker."""
+    await _pg_pool.execute(
+        "UPDATE documents SET processing_started_at = now() WHERE id = $1 AND status = 'processing'", document_id
+    )
+
+
+async def search_chunks(user_id: int, query_vector: list[float], embedding_model: str, limit: int = 20) -> list[dict]:
+    """The chunks closest in meaning to the question, from this user's PDFs only, closest first.
+
+    similarity = 1 - cosine distance: 1 means the same meaning, 0 unrelated.
+    hnsw.iterative_scan: the index finds nearest chunks across ALL users, then the user filter runs. Without
+    this, a user with few chunks could get back fewer results than asked for; with it, the index keeps
+    looking until it has enough of this user's chunks (pgvector 0.8+).
+    """
+    async with _pg_pool.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+        rows = await conn.fetch(
+            """
+            SELECT c.id, c.document_id, d.filename, c.position, c.page_start, c.page_end, c.heading_path,
+                   c.text, c.token_count, 1 - (c.embedding <=> $2) AS similarity
+            FROM chunks c JOIN documents d ON d.id = c.document_id
+            WHERE c.user_id = $1 AND c.embedding_model = $3 AND d.status = 'ready'
+            ORDER BY c.embedding <=> $2
+            LIMIT $4
+            """,
+            user_id, np.asarray(query_vector, dtype=np.float32), embedding_model, limit,
+        )
+    return [dict(row) for row in rows]
 
 
 async def fail_document(document_id: int, error: str) -> None:

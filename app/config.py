@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     session_max_seconds: int = 30 * 24 * 60 * 60  # must log in again after this, even if active
     # Signs the short-lived cookie that protects the trip to Google. Set a fixed value when running several servers.
     oauth_state_secret: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
+    # Gemini: embeddings now, answers in Phase 5. Free key from https://aistudio.google.com/apikey
+    gemini_api_key: str = ""
+    embedding_model: str = "gemini-embedding-2"
+    # Free tier: 100 embedded texts a minute (each chunk counts). We stay under it, leaving room for questions.
+    embedding_texts_per_minute: int = 90
     # PDF files live in object storage: Backblaze B2, through its S3-compatible API. Use a separate bucket per
     # environment (dev on your PC, prod on Render), each with a key that can reach only that bucket.
     s3_endpoint: str = ""  # e.g. https://s3.us-west-004.backblazeb2.com (shown on the bucket's page)

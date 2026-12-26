@@ -178,3 +178,14 @@ def test_a_page_is_never_emptied_by_header_removal():
     pages = [f"Slide {n}" for n in range(1, 5)]
     cleaned, removed = parsing.remove_headers_and_footers(pages)
     assert cleaned == pages and removed == []
+
+
+def test_headings_with_ligatures_are_kept():
+    """PyMuPDF4LLM empties headings like "Office" ("ffi" is one glyph); we read them again from the page."""
+    pdf = pymupdf.open()
+    for word in ("Office hours", "Profit", "Refunds"):
+        pdf.new_page().insert_htmlbox(pymupdf.Rect(72, 72, 540, 700), f"<h2>{word}</h2><p>Body text for {word}.</p>")
+    pages = parsing.parse_pdf(pdf).pages
+    first_lines = [page.markdown.splitlines()[0] for page in pages]
+    assert [line.lstrip("#").strip() for line in first_lines] == ["Office hours", "Profit", "Refunds"]
+    assert all(line.startswith("#") for line in first_lines)

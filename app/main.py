@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import files, storage
+from app import embeddings, files, storage
 from app.config import get_settings
 from app.logging_setup import setup_logging
 from app.request_log import RequestLogMiddleware
@@ -48,6 +48,7 @@ async def lifespan(app: FastAPI):
     # Runs once when the server starts: open the database connections and create the tables.
     await storage.connect()
     await files.connect()  # PDF storage (Backblaze B2); without its settings, uploads are off
+    embeddings.connect()  # Gemini embeddings; without GEMINI_API_KEY, PDFs wait in the queue
     stop_worker, worker_task = asyncio.Event(), None
     if settings.run_worker_in_api:
         from app import worker  # only needed in this mode

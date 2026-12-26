@@ -12,3 +12,6 @@ python-multipart==0.0.37  # lets FastAPI read file uploads (multipart/form-data)
 pymupdf==2.3  # opens and reads PDFs. AGPL licence: fine for this open-source app; closed-source use needs a paid licence
 pymupdf4llm==2.3  # PDF to Markdown: reading order, headings, tables. Same AGPL licence; brings its small layout model (onnxruntime)
 tiktoken==0.14.0  # counts tokens locally for chunk sizes (downloads its vocabulary once, then caches it)
+google-genai==3.12.0  # Gemini API: embeddings now, answers in Phase 5
+pgvector==0.5.1  # sends vectors between Python and Postgres (the vector type itself is the pgvector extension)
+numpy==2.5.5  # vectors as number arrays, the form pgvector expects
