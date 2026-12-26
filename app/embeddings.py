@@ -90,12 +90,14 @@ class Embedder(Protocol):
 
 
 class GeminiEmbedder:
-    def __init__(self, api_key: str, model: str, texts_per_minute: int, sleep=asyncio.sleep):
+    def __init__(self, api_key: str, model: str, texts_per_minute: int, sleep=asyncio.sleep,
+                 max_waits: int = MAX_RATE_LIMIT_WAITS):
         from google import genai  # imported here: tests never need it
 
         self._client = genai.Client(api_key=api_key)
         self._model = model
         self._limiter = RateLimiter(texts_per_minute, sleep=sleep)
+        self._max_waits = max_waits
         self._sleep = sleep
         self.name = f"{model}/{DIMENSIONS}"
 
@@ -112,7 +114,7 @@ class GeminiEmbedder:
     async def _embed_batch(self, batch: list[str]) -> list[list[float]]:
         from google.genai import types
 
-        for waits in range(MAX_RATE_LIMIT_WAITS + 1):
+        for waits in range(self._max_waits + 1):
             await self._limiter.acquire(len(batch))
             try:
                 result = await self._client.aio.models.embed_content(
@@ -123,7 +125,7 @@ class GeminiEmbedder:
                 )
             except Exception as error:
                 delay = retry_delay(error)
-                if delay is None or waits == MAX_RATE_LIMIT_WAITS:
+                if delay is None or waits == self._max_waits:
                     raise
                 logger.warning("embedding rate limited, waiting", extra={"wait_seconds": delay, "texts": len(batch)})
                 await self._sleep(delay)
@@ -159,23 +161,29 @@ class FakeEmbedder:
 
 
 _embedder: Embedder | None = None
+# Questions get their own embedder and limiter. Sharing the PDF one would make a question wait behind a big
+# PDF's batches for up to a minute. Together they stay under the free tier's 100 texts a minute.
+_query_embedder: Embedder | None = None
 
 
 def connect() -> None:
     """Pick the embedder at start-up: Gemini when a key is set."""
-    global _embedder
+    global _embedder, _query_embedder
     if settings.gemini_api_key:
         _embedder = GeminiEmbedder(settings.gemini_api_key, settings.embedding_model, settings.embedding_texts_per_minute)
+        _query_embedder = GeminiEmbedder(
+            settings.gemini_api_key, settings.embedding_model, settings.query_texts_per_minute, max_waits=1
+        )
         logger.info("embeddings ready", extra={"model": _embedder.name})
     else:
-        _embedder = None
+        _embedder = _query_embedder = None
         logger.warning("GEMINI_API_KEY is not set: PDFs can't be embedded, so the worker won't start")
 
 
 def use(embedder: Embedder | None) -> None:
-    """Swap the embedder (tests use FakeEmbedder)."""
-    global _embedder
-    _embedder = embedder
+    """Swap the embedder (tests use FakeEmbedder), for PDFs and questions alike."""
+    global _embedder, _query_embedder
+    _embedder = _query_embedder = embedder
 
 
 def enabled() -> bool:
@@ -203,7 +211,7 @@ async def embed_documents(chunks: list, on_batch: OnBatch | None = None) -> list
 
 
 async def embed_query(question: str) -> list[float]:
-    if _embedder is None:
+    if _query_embedder is None:
         raise RuntimeError("no embedder configured")
-    [vector] = await _embedder.embed([query_input(question)])
+    [vector] = await _query_embedder.embed([query_input(question)])
     return vector

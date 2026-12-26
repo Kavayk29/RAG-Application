@@ -177,17 +177,29 @@ async def run(stop: asyncio.Event) -> None:
     logger.info("worker stopped")
 
 
+async def run_answers(stop: asyncio.Event) -> None:
+    """The answer worker (answer_worker.py): needs Gemini for both the search and the answer."""
+    from app import answer_worker, llm
+
+    if not (embeddings.enabled() and llm.enabled()):
+        logger.warning("answer worker not started: no GEMINI_API_KEY")
+        return
+    await answer_worker.run(stop)
+
+
 async def _main() -> None:
-    """python -m app.worker: run the worker on its own, until Ctrl+C."""
+    """python -m app.worker: run the PDF worker and the answer worker on their own, until Ctrl+C."""
+    from app import llm
     from app.logging_setup import setup_logging
 
     setup_logging()
     await storage.connect()
     await files.connect()
     embeddings.connect()
+    llm.connect()
     stop = asyncio.Event()
     try:
-        await run(stop)
+        await asyncio.gather(run(stop), run_answers(stop))
     except asyncio.CancelledError:
         stop.set()
     finally:

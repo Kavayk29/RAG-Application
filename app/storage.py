@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 # Created once at startup by connect(), closed at shutdown by disconnect().
 _redis: redis.Redis | None = None
+_live_redis: redis.Redis | None = None  # for long blocking reads (live answers): no 5-second read timeout
 _pg_pool: asyncpg.Pool | None = None
 
 # Give up quickly instead of making a request hang when Redis is not reachable.
@@ -131,12 +132,33 @@ CREATE TABLE IF NOT EXISTS messages (
     -- Answers only: where each [n] came from. A copy of filename and pages, not just chunk ids,
     -- so an old answer still shows its sources after the PDF is deleted.
     citations  JSONB       NOT NULL DEFAULT '[]',
-    -- streaming: the answer is still being written; failed: it stopped part way. Questions are always done.
-    status     TEXT        NOT NULL DEFAULT 'done' CHECK (status IN ('streaming', 'done', 'failed')),
+    status     TEXT        NOT NULL DEFAULT 'done',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- Opening a chat reads its messages in order from this index; no separate sort step.
-CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id, created_at, id);
+-- Phase 5 part 4: the messages table is also the queue of questions (see answers.py).
+--   question: waiting -> processing -> done, or failed (it then pauses its chat until retried or removed)
+--   answer:   saved once, complete, as done
+ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_status_check;
+ALTER TABLE messages ADD CONSTRAINT messages_status_check CHECK (status IN ('waiting', 'processing', 'done', 'failed'));
+ALTER TABLE messages
+    ADD COLUMN IF NOT EXISTS reply_to     BIGINT REFERENCES messages(id) ON DELETE CASCADE,  -- answers: their question
+    ADD COLUMN IF NOT EXISTS error        TEXT,  -- failed questions: why, in words the user can act on
+    ADD COLUMN IF NOT EXISTS attempts     INTEGER NOT NULL DEFAULT 0,  -- tries so far; failed after max_attempts
+    ADD COLUMN IF NOT EXISTS available_at TIMESTAMPTZ NOT NULL DEFAULT now(),  -- a retry waits until then
+    ADD COLUMN IF NOT EXISTS claim_token  TEXT,  -- which claim holds it: a worker that lost it can't save
+    ADD COLUMN IF NOT EXISTS lease_until  TIMESTAMPTZ;  -- the claim ends then unless renewed (worker died)
+-- One answer per question, and one question being answered at a time per chat.
+CREATE UNIQUE INDEX IF NOT EXISTS messages_one_reply ON messages (reply_to);
+CREATE UNIQUE INDEX IF NOT EXISTS messages_one_processing ON messages (chat_id) WHERE status = 'processing';
+-- History summary (history.py): old turns folded into a running summary for Gemini.
+-- summarized_until: the last folded turn (a question's id); later turns are sent word for word.
+ALTER TABLE chats
+    ADD COLUMN IF NOT EXISTS summary          TEXT   NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS summarized_until BIGINT NOT NULL DEFAULT 0;
+-- The queue: only unfinished rows, so it stays tiny however long the chats get.
+CREATE INDEX IF NOT EXISTS messages_unfinished ON messages (chat_id, id) WHERE status <> 'done';
+-- Opening a chat reads its messages from this index.
+CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id, id);
 """
 
 
@@ -144,9 +166,11 @@ CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id, created_at, id);
 
 async def connect() -> None:
     """Open the Redis client and the Postgres connection pool, and make sure the tables exist."""
-    global _redis, _pg_pool
+    global _redis, _live_redis, _pg_pool
     _redis = redis.from_url(settings.redis_url, decode_responses=True, **REDIS_LIMITS)
     await _redis.ping()  # fail fast if Redis is not reachable
+    # A page waiting for the next words blocks for up to 15 s, longer than _redis's read timeout allows.
+    _live_redis = redis.from_url(settings.redis_url, decode_responses=True, socket_connect_timeout=2, socket_timeout=None)
     # Tables first, on a plain connection: the pool's connections need the vector type to exist already.
     setup = await asyncpg.connect(settings.database_url)
     try:
@@ -163,6 +187,8 @@ async def connect() -> None:
 async def disconnect() -> None:
     if _redis is not None:
         await _redis.aclose()
+    if _live_redis is not None:
+        await _live_redis.aclose()
     if _pg_pool is not None:
         await _pg_pool.close()
 
@@ -173,6 +199,10 @@ def postgres() -> asyncpg.Pool:
 
 def cache() -> redis.Redis:
     return _redis
+
+
+def live_cache() -> redis.Redis:
+    return _live_redis
 
 
 # ---------- Users: Postgres ----------
@@ -380,7 +410,29 @@ async def search_chunks(user_id: int, query_vector: list[float], embedding_model
             """,
             user_id, np.asarray(query_vector, dtype=np.float32), embedding_model, limit,
         )
-    return [dict(row) for row in rows]
+    # relaxed_order may return a few rows slightly out of order; callers rely on best-first.
+    return sorted((dict(row) for row in rows), key=lambda r: r["similarity"], reverse=True)
+
+
+async def document_counts(user_id: int) -> tuple[int, int]:
+    """(PDFs ready to search, PDFs still on their way: uploading, queued or processing)."""
+    row = await _pg_pool.fetchrow(
+        """
+        SELECT count(*) FILTER (WHERE status = 'ready') AS ready,
+               count(*) FILTER (WHERE status IN ('uploading', 'queued', 'processing')) AS pending
+        FROM documents WHERE user_id = $1
+        """,
+        user_id,
+    )
+    return row["ready"], row["pending"]
+
+
+async def mark_documents_used(user_id: int, document_ids: list[int]) -> None:
+    """A chat just used these PDFs: the 30-day cleanup counts from now."""
+    if document_ids:
+        await _pg_pool.execute(
+            "UPDATE documents SET last_used_at = now() WHERE user_id = $1 AND id = ANY($2::int[])", user_id, document_ids
+        )
 
 
 async def fail_document(document_id: int, error: str) -> None:
@@ -489,7 +541,10 @@ async def delete_all_sessions(user_id: int) -> int:
 # So every read checks the chat's user_id first, and one user can never see another's messages.
 
 CHAT_COLUMNS = "id, title, created_at, updated_at"
-MESSAGE_COLUMNS = "id, role, content, citations, status, created_at"
+MESSAGE_COLUMNS = "id, role, content, citations, status, error, reply_to, created_at"
+# Questions can be sent faster than they are answered, so rows arrive Q1, Q2, A1, A2.
+# Each answer is placed right after its question: Q1, A1, Q2, A2.
+CONVERSATION_ORDER = "COALESCE(m.reply_to, m.id), m.id"
 
 
 def _message(row: asyncpg.Record) -> Message:
@@ -527,11 +582,43 @@ async def list_messages(user_id: int, chat_id: int) -> list[Message]:
         SELECT {", ".join("m." + c for c in MESSAGE_COLUMNS.split(", "))}
         FROM messages m JOIN chats c ON c.id = m.chat_id
         WHERE m.chat_id = $1 AND c.user_id = $2
-        ORDER BY m.created_at, m.id
+        ORDER BY {CONVERSATION_ORDER}
         """,
         chat_id, user_id,
     )
     return [_message(row) for row in rows]
+
+
+async def history_before(chat_id: int, message_id: int) -> list[Message]:
+    """The finished conversation before this question, in order: what the answer may build on."""
+    rows = await _pg_pool.fetch(
+        f"""
+        SELECT {", ".join("m." + c for c in MESSAGE_COLUMNS.split(", "))} FROM messages m
+        WHERE m.chat_id = $1 AND m.status = 'done' AND COALESCE(m.reply_to, m.id) < $2
+        ORDER BY {CONVERSATION_ORDER}
+        """,
+        chat_id, message_id,
+    )
+    return [_message(row) for row in rows]
+
+
+async def chat_summary(chat_id: int) -> tuple[str, int]:
+    """(summary, last summarized turn) of a chat."""
+    row = await _pg_pool.fetchrow("SELECT summary, summarized_until FROM chats WHERE id = $1", chat_id)
+    return (row["summary"], row["summarized_until"]) if row else ("", 0)
+
+
+async def save_chat_summary(chat_id: int, summary: str, until: int, message_id: int, claim_token: str) -> None:
+    """Save a new summary, only while this worker still holds the question it was made for."""
+    await _pg_pool.execute(
+        """
+        UPDATE chats SET summary = $2, summarized_until = $3
+        WHERE id = $1 AND EXISTS (
+            SELECT 1 FROM messages WHERE id = $4 AND claim_token = $5 AND status = 'processing'
+        )
+        """,
+        chat_id, summary, until, message_id, claim_token,
+    )
 
 
 async def add_message(

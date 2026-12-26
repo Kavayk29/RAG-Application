@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import embeddings, files, storage
+from app import embeddings, files, llm, storage
 from app.config import get_settings
 from app.logging_setup import setup_logging
 from app.request_log import RequestLogMiddleware
@@ -49,16 +49,18 @@ async def lifespan(app: FastAPI):
     await storage.connect()
     await files.connect()  # PDF storage (Backblaze B2); without its settings, uploads are off
     embeddings.connect()  # Gemini embeddings; without GEMINI_API_KEY, PDFs wait in the queue
-    stop_worker, worker_task = asyncio.Event(), None
+    llm.connect()  # Gemini text models: rewriting questions and writing answers
+    stop_worker, worker_tasks = asyncio.Event(), []
     if settings.run_worker_in_api:
         from app import worker  # only needed in this mode
 
-        worker_task = asyncio.create_task(worker.run(stop_worker))
+        # Two workers in one process: PDFs (parse, chunk, embed) and answers (the question queue).
+        worker_tasks = [asyncio.create_task(worker.run(stop_worker)), asyncio.create_task(worker.run_answers(stop_worker))]
     yield  # the app serves requests while paused here
-    # Runs once when the server stops: let the worker finish the PDF it is on, then close the connections.
-    if worker_task is not None:
+    # Runs once when the server stops: let the workers finish what they are on, then close the connections.
+    if worker_tasks:
         stop_worker.set()
-        await asyncio.gather(worker_task, return_exceptions=True)
+        await asyncio.gather(*worker_tasks, return_exceptions=True)
     await storage.disconnect()
 
 
@@ -77,6 +79,7 @@ app.add_middleware(RequestLogMiddleware)
 app.include_router(auth.router)
 app.include_router(documents.router)
 app.include_router(chats.router)
+app.include_router(chats.messages_router)
 app.mount("/static", RevalidatedStaticFiles(directory=STATIC_DIR), name="static")
 
 

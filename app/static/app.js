@@ -1,5 +1,5 @@
 // The web page. It calls the same API as any other client; the browser adds the session cookie by itself.
-// Phase 1: login, logout and delete account. Phase 2: upload, list and delete PDFs. Chat comes in later phases.
+// Login and account; the PDF list (upload, status, delete); and chats: ask, watch the answer arrive live, retry.
 
 const $ = (id) => document.getElementById(id);
 
@@ -67,7 +67,7 @@ async function start() {
   $("login").hidden = true;
   $("app").hidden = false;
   $("user-name").textContent = me.user.name;
-  await loadDocuments();
+  await Promise.all([loadDocuments(), loadChats()]);
 }
 
 // ---------- PDFs ----------
@@ -93,7 +93,7 @@ function renderDocuments(documents) {
   $("docs-empty").hidden = documents.length > 0;
   $("documents").replaceChildren(...documents.map(documentRow));
   const ready = documents.some((d) => d.status === "ready");
-  $("input").placeholder = ready ? "Chat comes in a later phase" : "Upload a PDF first";
+  $("input").placeholder = ready ? "Ask about your PDFs" : "Upload a PDF, then ask about it";
 }
 
 function documentRow(doc) {
@@ -197,6 +197,280 @@ $("file-picker").onchange = () => {
   if (picked.length) uploadFiles(picked);
   $("file-picker").value = ""; // so picking the same file again still fires onchange
 };
+
+// ---------- Chats: the list ----------
+
+let currentChat = null; // the open chat's id, or null for a new chat that has no question yet
+let events = null; // the open chat's live stream (EventSource)
+
+async function loadChats() {
+  try {
+    const chats = await (await api("GET", "/chats")).json();
+    $("chats-empty").hidden = chats.length > 0;
+    $("chats").replaceChildren(...chats.map(chatRow));
+  } catch (error) {
+    handleError(error);
+  }
+}
+
+function chatRow(chat) {
+  const row = document.createElement("li");
+  row.classList.toggle("active", chat.id === currentChat);
+  const open = document.createElement("button");
+  open.className = "open";
+  open.textContent = chat.title;
+  open.title = chat.title;
+  open.onclick = () => openChat(chat.id);
+  const remove = document.createElement("button");
+  remove.className = "quiet danger remove";
+  remove.textContent = "Delete";
+  remove.setAttribute("aria-label", `Delete chat ${chat.title}`);
+  remove.onclick = () => deleteChat(chat, remove);
+  row.append(open, remove);
+  return row;
+}
+
+async function deleteChat(chat, button) {
+  if (!button.classList.contains("sure")) {
+    button.classList.add("sure");
+    button.textContent = "Sure?";
+    setTimeout(() => {
+      button.classList.remove("sure");
+      button.textContent = "Delete";
+    }, 4000);
+    return;
+  }
+  button.disabled = true;
+  try {
+    await api("DELETE", `/chats/${chat.id}`);
+    if (chat.id === currentChat) newChat();
+  } catch (error) {
+    handleError(error);
+  }
+  await loadChats();
+}
+
+function newChat() {
+  if (events) events.close();
+  events = null;
+  currentChat = null;
+  $("title").textContent = "Ask your PDFs";
+  $("messages").replaceChildren();
+  $("start").hidden = false;
+  showError(null);
+  for (const row of $("chats").children) row.classList.remove("active");
+  $("input").focus();
+}
+
+// ---------- Chats: one conversation, live ----------
+
+// The server sends a snapshot of the whole chat first, then each change. EventSource reconnects by itself
+// after a lost connection, and the new snapshot puts the page right again.
+function openChat(id) {
+  if (events) events.close();
+  currentChat = id;
+  closeMenu();
+  showError(null);
+  loadChats(); // marks the open chat in the list
+  events = new EventSource(`/chats/${id}/events`);
+  const on = (name, handler) => events.addEventListener(name, (e) => handler(JSON.parse(e.data)));
+  on("snapshot", renderSnapshot);
+  on("queued", (d) => { if (!turnOf(d.message_id)) setTimeout(() => !turnOf(d.message_id) && reloadChat(), 300); });
+  on("started", (d) => startAnswer(d.message_id));
+  on("piece", (d) => addPiece(d.message_id, d.text));
+  on("reset", (d) => startAnswer(d.message_id, "Trying again…"));
+  on("done", (d) => { finishAnswer(d.message_id, d.text, d.citations); loadChats(); });
+  on("failed", (d) => failAnswer(d.message_id, d.error));
+  on("removed", (d) => turnOf(d.message_id)?.remove());
+  on("deleted", () => { newChat(); loadChats(); });
+  events.onerror = () => {
+    // CLOSED: the server refused the stream (logged out, or the chat is gone). Find out which.
+    if (events.readyState === EventSource.CLOSED) reloadChat();
+  };
+}
+
+async function reloadChat() {
+  if (currentChat === null) return;
+  try {
+    renderSnapshot(await (await api("GET", `/chats/${currentChat}`)).json());
+  } catch (error) {
+    if (error.status === 404) { newChat(); loadChats(); }
+    handleError(error);
+  }
+}
+
+function renderSnapshot({ chat, messages }) {
+  $("title").textContent = chat.title;
+  $("start").hidden = messages.length > 0;
+  $("messages").replaceChildren();
+  for (const m of messages) {
+    if (m.role === "user") {
+      const turn = addTurn(m.id, m.content);
+      if (m.status === "waiting") setAnswerNote(turn, "Waiting…");
+      if (m.status === "processing") setAnswerNote(turn, "Thinking…");
+      if (m.status === "failed") failAnswer(m.id, m.error);
+    } else {
+      finishAnswer(m.reply_to, m.content, m.citations);
+    }
+  }
+  scrollDown();
+}
+
+// One turn = a question and its answer, keyed by the question's id.
+function turnOf(questionId) {
+  return $("messages").querySelector(`[data-question="${questionId}"]`);
+}
+
+function addTurn(questionId, question) {
+  const turn = document.createElement("li");
+  turn.className = "turn";
+  turn.dataset.question = questionId;
+  const asked = document.createElement("p");
+  asked.className = "question";
+  asked.textContent = question;
+  const answer = document.createElement("div");
+  answer.className = "answer";
+  turn.append(asked, answer);
+  $("messages").append(turn);
+  $("start").hidden = true;
+  return turn;
+}
+
+function setAnswerNote(turn, text) {
+  const note = document.createElement("p");
+  note.className = "thinking";
+  note.textContent = text;
+  turn.querySelector(".answer").replaceChildren(note);
+}
+
+function startAnswer(questionId, note = "Thinking…") {
+  const turn = turnOf(questionId);
+  if (turn) setAnswerNote(turn, note);
+}
+
+function addPiece(questionId, text) {
+  const answer = turnOf(questionId)?.querySelector(".answer");
+  if (!answer) return;
+  let body = answer.querySelector(".text");
+  if (!body) {
+    body = document.createElement("p");
+    body.className = "text";
+    answer.replaceChildren(body);
+  }
+  body.textContent += text;
+  scrollDown();
+}
+
+// The final answer replaces the live words (in case a piece was missed), with [n] marked and the sources below.
+function finishAnswer(questionId, text, citations) {
+  const answer = turnOf(questionId)?.querySelector(".answer");
+  if (!answer) return;
+  const body = document.createElement("p");
+  body.className = "text";
+  for (const part of text.split(/(\[\d+\])/)) {
+    if (/^\[\d+\]$/.test(part)) {
+      const cite = document.createElement("span");
+      cite.className = "cite";
+      cite.textContent = part;
+      body.append(cite);
+    } else {
+      body.append(part);
+    }
+  }
+  answer.replaceChildren(body);
+  if (citations?.length) answer.append(sourcesList(citations));
+  scrollDown();
+}
+
+function sourcesList(citations) {
+  const list = document.createElement("ul");
+  list.className = "sources";
+  for (const c of citations) {
+    const item = document.createElement("li");
+    const pages = c.page_start === c.page_end ? `p. ${c.page_start}` : `pp. ${c.page_start}–${c.page_end}`;
+    item.textContent = `[${c.n}] ${c.filename}, ${pages}`;
+    list.append(item);
+  }
+  return list;
+}
+
+// A failed question pauses its chat: the questions after it wait until it is retried or removed.
+function failAnswer(questionId, error) {
+  const answer = turnOf(questionId)?.querySelector(".answer");
+  if (!answer) return;
+  const note = document.createElement("p");
+  note.className = "error";
+  note.textContent = error || "Something went wrong while answering.";
+  const retry = document.createElement("button");
+  retry.className = "quiet";
+  retry.textContent = "Try again";
+  retry.onclick = () => questionAction("POST", `/messages/${questionId}/retry`);
+  const remove = document.createElement("button");
+  remove.className = "quiet danger";
+  remove.textContent = "Remove question";
+  remove.onclick = () => questionAction("DELETE", `/messages/${questionId}`);
+  const buttons = document.createElement("div");
+  buttons.className = "actions";
+  buttons.append(retry, remove);
+  answer.replaceChildren(note, buttons);
+}
+
+async function questionAction(method, path) {
+  try {
+    await api(method, path);
+  } catch (error) {
+    handleError(error);
+  }
+}
+
+function scrollDown() {
+  $("scroll").scrollTop = $("scroll").scrollHeight;
+}
+
+// ---------- Asking ----------
+
+async function ask(question) {
+  showError(null);
+  $("send").disabled = true;
+  try {
+    if (currentChat === null) {
+      // A new chat is made on the first question, so empty chats never fill the list.
+      const chat = await (await api("POST", "/chats")).json();
+      openChat(chat.id);
+    }
+    const chatId = currentChat;
+    const { message_id } = await (await api("POST", `/chats/${chatId}/messages`, { question })).json();
+    if (chatId === currentChat && !turnOf(message_id)) setAnswerNote(addTurn(message_id, question), "Waiting…");
+    $("input").value = "";
+    resizeInput();
+    scrollDown();
+    loadChats();
+  } catch (error) {
+    handleError(error);
+  } finally {
+    $("send").disabled = false;
+  }
+}
+
+function resizeInput() {
+  $("input").style.height = "auto";
+  $("input").style.height = `${$("input").scrollHeight + 2}px`;
+}
+
+$("composer").onsubmit = (event) => {
+  event.preventDefault();
+  const question = $("input").value.trim();
+  if (question) ask(question);
+};
+// Enter asks; Shift+Enter makes a new line.
+$("input").onkeydown = (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("composer").requestSubmit();
+  }
+};
+$("input").oninput = resizeInput;
+$("new-chat").onclick = () => { newChat(); closeMenu(); };
 
 // ---------- Buttons ----------
 

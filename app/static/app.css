@@ -73,7 +73,30 @@ code { font: 14px/1.5 ui-monospace, Consolas, monospace; background: light-dark(
 .documents .why.warn { color: var(--muted); }
 .documents .meta { flex-basis: 100%; margin: 0; font-size: 12px; color: var(--muted); }
 .documents li:has(.why), .documents li:has(.meta) { flex-wrap: wrap; }
-@media (hover: none) { .documents .remove { opacity: 1; } }  /* touch screens have no hover */
+@media (hover: none) { .documents .remove, .chats .remove { opacity: 1; } }  /* touch screens have no hover */
+
+/* Chat list */
+.panel-head { display: flex; align-items: center; justify-content: space-between; }
+#new-chat { min-height: 30px; font-size: 14px; }
+.chats { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.chats li { display: flex; align-items: center; gap: 4px; border-radius: 8px; }
+.chats li:hover, .chats li:focus-within { background: light-dark(#0000000a, #ffffff0d); }
+.chats li.active { background: light-dark(#4f5bd51f, #4f5bd533); }
+.chats .open { flex: 1; min-width: 0; padding: 7px 8px; border: 0; background: none; text-align: left; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chats .remove { min-height: 28px; padding: 0 8px; font-size: 13px; opacity: 0; }
+.chats li:hover .remove, .chats li:focus-within .remove, .chats .remove.sure { opacity: 1; }
+
+/* Conversation: each turn is a question (right) and its answer (left), with the sources under the answer */
+.messages { list-style: none; max-width: 780px; margin: 0 auto; padding: 24px 0; display: flex; flex-direction: column; gap: 22px; }
+.turn { display: flex; flex-direction: column; gap: 10px; }
+.question { align-self: flex-end; max-width: 80%; margin: 0; padding: 10px 14px; border-radius: 14px 14px 4px 14px; background: light-dark(#4f5bd51f, #4f5bd540); white-space: pre-wrap; overflow-wrap: anywhere; }
+.answer .text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.answer .thinking { margin: 0; color: var(--muted); font-style: italic; }
+.answer .error { margin: 0 0 4px; }
+.answer .actions { display: flex; gap: 6px; }
+.cite { font-size: 12px; font-weight: 600; vertical-align: 2px; color: var(--accent); }
+.sources { list-style: none; margin: 8px 0 0; padding: 8px 0 0; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+.page-error { max-width: 780px; width: 100%; margin: 0 auto; padding: 0 24px; }
 @media (max-width: 760px) {
   #app { grid-template-columns: minmax(0, 1fr); }
   #sidebar { position: fixed; inset: 0 auto 0 0; width: min(310px, 85vw); z-index: 2; visibility: hidden; transform: translateX(-100%); transition: transform .18s, visibility .18s; }

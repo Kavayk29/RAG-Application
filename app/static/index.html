@@ -33,8 +33,12 @@
         <ul id="documents" class="documents"></ul>
       </section>
       <section class="panel grow">
-        <h2>Chats</h2>
-        <p class="empty">No chats yet.</p>
+        <div class="panel-head">
+          <h2>Chats</h2>
+          <button id="new-chat" class="quiet">+ New chat</button>
+        </div>
+        <p id="chats-empty" class="empty">No chats yet.</p>
+        <ul id="chats" class="chats"></ul>
       </section>
       <footer>
         <span id="user-name"></span>
@@ -52,15 +56,16 @@
         <h2 id="title">Ask your PDFs</h2>
       </header>
       <div id="scroll">
-        <div class="start">
+        <div id="start" class="start">
           <h1>Ask your PDFs</h1>
-          <p>Upload a PDF first. Then ask anything about it, and the answer will cite the page.</p>
-          <p id="page-error" class="error" role="alert" hidden></p>
+          <p>Upload a PDF, then ask anything about it. Every answer cites the PDF and page it came from.</p>
         </div>
+        <ol id="messages" class="messages" aria-live="polite"></ol>
       </div>
+      <p id="page-error" class="error page-error" role="alert" hidden></p>
       <form id="composer">
-        <textarea id="input" rows="1" placeholder="Upload a PDF first" aria-label="Question" disabled></textarea>
-        <button id="send" class="primary" disabled>Ask</button>
+        <textarea id="input" rows="1" placeholder="Ask about your PDFs" aria-label="Question" maxlength="2000"></textarea>
+        <button id="send" class="primary">Ask</button>
       </form>
     </section>
   </div>

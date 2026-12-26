@@ -57,7 +57,10 @@ class Message(BaseModel):
     role: Literal["user", "assistant"]  # who wrote it: the person, or Gemini
     content: str
     citations: list[Citation] = []  # answers only
-    status: Literal["streaming", "done", "failed"]
+    # Questions: waiting -> processing -> done, or failed. Answers are saved complete, as done.
+    status: Literal["waiting", "processing", "done", "failed"]
+    error: str | None = None  # failed questions: why
+    reply_to: int | None = None  # answers: the question they answer
     created_at: datetime
 
 
@@ -75,3 +78,15 @@ class ChatWithMessages(BaseModel):
 
     chat: Chat
     messages: list[Message]
+
+
+
+class AskRequest(BaseModel):
+    question: str
+
+
+class Asked(BaseModel):
+    """What sending a question returns: the answer comes through GET /chats/{chat_id}/events."""
+
+    chat_id: int
+    message_id: int

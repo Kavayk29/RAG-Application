@@ -30,11 +30,46 @@ class Settings(BaseSettings):
     session_max_seconds: int = 30 * 24 * 60 * 60  # must log in again after this, even if active
     # Signs the short-lived cookie that protects the trip to Google. Set a fixed value when running several servers.
     oauth_state_secret: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
-    # Gemini: embeddings now, answers in Phase 5. Free key from https://aistudio.google.com/apikey
+    # Gemini: embeddings, and text models for answers. Free key from https://aistudio.google.com/apikey
     gemini_api_key: str = ""
     embedding_model: str = "gemini-embedding-2"
-    # Free tier: 100 embedded texts a minute (each chunk counts). We stay under it, leaving room for questions.
-    embedding_texts_per_minute: int = 90
+    # Free tier: 100 embedded texts a minute (each chunk counts). PDFs and questions together stay under it.
+    embedding_texts_per_minute: int = 85  # PDFs' chunks
+    query_texts_per_minute: int = 10  # questions: their own limiter, so they never wait behind a big PDF
+    # Text models. chat_model writes answers (part 4); rewrite_model turns a follow-up into a self-contained
+    # question before search. Check the names your key can use with client.models.list() when Google retires one.
+    chat_model: str = "gemini-3.5-flash-lite"  # 3.5-flash took 30-35 s per call when tested (high demand)
+    # Free tier: 15 calls a minute PER MODEL. The helpers (rewrite, grader, summary) use a different model from
+    # the answers, so each gets its own 15. Measured: 3.1-flash-lite grades in 0.4-1.0 s with the same decisions.
+    rewrite_model: str = "gemini-3.1-flash-lite"
+    grader_model: str = "gemini-3.1-flash-lite"  # checks which found chunks help (grading.py)
+    text_calls_per_minute: int = 14  # per model; calls over this wait their turn instead of failing with 429
+    helper_thinking_level: str = "minimal"  # small tasks like the rewrite: thinking only adds seconds
+    helper_timeout_seconds: float = 15.0
+    # Retrieval (see retrieval.py).
+    search_limit: int = 20  # nearest chunks fetched per question
+    context_token_budget: int = 4000  # chunk tokens put in the prompt: usually 6-10 chunks
+    # Chunks below this are dropped. Measured with gemini-embedding-2: on-topic questions scored 0.70-0.74,
+    # unrelated ones 0.48-0.63, so this only removes clear junk; the prompt's "I don't know" rule does the rest.
+    # Tune it on real questions in Phase 10 (evals).
+    min_similarity: float = 0.5
+    rewrite_history_messages: int = 6  # the last 3 questions and answers are enough to resolve "it", "that"
+    # Past questions and answers sent with each answer. Over this, the oldest are folded into a summary (history.py).
+    history_token_budget: int = 3000
+    summary_max_tokens: int = 400
+    # Answers (answer_worker.py). No browser waits on these calls: the worker makes them, and the page gets the words live.
+    answer_thinking_level: str = "low"  # a little thinking helps an answer use its sources; "minimal" is fastest
+    answer_max_tokens: int = 2048
+    answer_timeout_seconds: float = 60.0  # one call, or the wait for the next piece of a stream
+    answer_open_retries: int = 2  # retries of a busy or broken call before its first words
+    answer_retry_base_seconds: float = 1.0  # waits about 1, 2 seconds between them
+    # The question queue (answers.py): the same design as the LLM Gateway.
+    answer_concurrency: int = 5  # chats one worker answers at the same time (PDF processing has its own)
+    lease_seconds: float = 30.0  # a worker that is silent for this long is considered dead
+    answer_max_attempts: int = 3  # for answers that break off halfway or whose worker died
+    queue_poll_seconds: float = 2.0  # workers are woken on new questions; this check is the safety net
+    queue_max_per_user: int = 10  # unanswered questions one user may have; each one costs Gemini calls
+    max_question_chars: int = 2000
     # PDF files live in object storage: Backblaze B2, through its S3-compatible API. Use a separate bucket per
     # environment (dev on your PC, prod on Render), each with a key that can reach only that bucket.
     s3_endpoint: str = ""  # e.g. https://s3.us-west-004.backblazeb2.com (shown on the bucket's page)

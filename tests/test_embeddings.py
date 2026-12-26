@@ -58,6 +58,7 @@ def gemini_with(embed_content, per_minute: int = 1000):
     embedder._model = "gemini-embedding-2"
     embedder._limiter = embeddings.RateLimiter(per_minute, sleep=sleep)
     embedder._sleep = sleep
+    embedder._max_waits = embeddings.MAX_RATE_LIMIT_WAITS
     embedder.name = "gemini-embedding-2/768"
     return embedder, sleeps
 
