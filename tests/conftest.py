@@ -23,7 +23,7 @@ import asyncpg  # noqa: E402
 import httpx2  # noqa: E402
 import pytest_asyncio  # noqa: E402
 
-from app import embeddings, files, llm, storage  # noqa: E402
+from app import embeddings, files, llm, rerank, storage  # noqa: E402
 from app.auth import SESSION_COOKIE, hash_secret  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.main import app  # noqa: E402
@@ -43,6 +43,7 @@ async def db():
     files.use(files.MemoryStore())
     embeddings.use(embeddings.FakeEmbedder())
     llm.use(llm.FakeTextModel())
+    rerank.use(None)  # off by default: tests see the search's own order; test_rerank.py turns it on
     yield storage.postgres()
     files.use(None)
     embeddings.use(None)

@@ -15,3 +15,4 @@ tiktoken==0.14.0  # counts tokens locally for chunk sizes (downloads its vocabul
 google-genai==3.12.0  # Gemini API: embeddings now, answers in Phase 5
 pgvector==0.5.1  # sends vectors between Python and Postgres (the vector type itself is the pgvector extension)
 numpy==2.5.5  # vectors as number arrays, the form pgvector expects
+httpx==0.29.0

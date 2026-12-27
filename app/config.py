@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     oauth_state_secret: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
     # Gemini: embeddings, and text models for answers. Free key from https://aistudio.google.com/apikey
     gemini_api_key: str = ""
+    # Reranker (Phase 6): Cohere rerank-v3.5. Without a key, chunks keep the hybrid search's order.
+    cohere_api_key: str = ""
+    rerank_model: str = "rerank-v3.5"
+    rerank_calls_per_minute: int = 9  # trial key allows 10
+    rerank_timeout_seconds: float = 10
     embedding_model: str = "gemini-embedding-2"
     # Free tier: 100 embedded texts a minute (each chunk counts). PDFs and questions together stay under it.
     embedding_texts_per_minute: int = 85  # PDFs' chunks
@@ -47,7 +52,8 @@ class Settings(BaseSettings):
     helper_thinking_level: str = "minimal"  # small tasks like the rewrite: thinking only adds seconds
     helper_timeout_seconds: float = 15.0
     # Retrieval (see retrieval.py).
-    search_limit: int = 20  # nearest chunks fetched per question
+    search_limit: int = 20  # per search list (meaning, words); the merged list is cut to this too
+    rrf_k: int = 60  # Reciprocal Rank Fusion constant: 1 / (60 + position); 60 is the standard value  # nearest chunks fetched per question
     context_token_budget: int = 4000  # chunk tokens put in the prompt: usually 6-10 chunks
     # Chunks below this are dropped. Measured with gemini-embedding-2: on-topic questions scored 0.70-0.74,
     # unrelated ones 0.48-0.63, so this only removes clear junk; the prompt's "I don't know" rule does the rest.

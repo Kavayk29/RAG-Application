@@ -15,24 +15,23 @@ def source(n: int, text: str) -> Source:
 SOURCES = [source(1, "Refunds within 30 days."), source(2, "Office in Dublin."), source(3, "EU orders: 14 more days.")]
 
 
-async def test_only_useful_sources_are_kept_and_renumbered(db):
-    fake = llm.FakeTextModel(reply=json.dumps({"useful": [3, 1]}))
+async def test_needed_keeps_every_source(db):
+    fake = llm.FakeTextModel(reply=json.dumps({"needed": True}))
     llm.use(fake)
-    kept = await grading.grade("How long are refunds for EU orders?", SOURCES)
-    assert [(s.n, s.chunk_id) for s in kept] == [(1, 101), (2, 103)]  # best-first order kept, numbers 1..n
+    assert await grading.grade("How long are refunds for EU orders?", SOURCES) == SOURCES  # none dropped
     [call] = fake.calls
     assert call["system"] == grading.GRADE_SYSTEM
     assert '<source n="3"' in call["prompt"] and call["prompt"].endswith("Message: How long are refunds for EU orders?")
 
 
 async def test_small_talk_keeps_nothing(db):
-    llm.use(llm.FakeTextModel(reply=json.dumps({"useful": []})))
+    llm.use(llm.FakeTextModel(reply=json.dumps({"needed": False})))
     assert await grading.grade("thanks!", SOURCES) == []
 
 
 async def test_a_failed_or_odd_grade_keeps_every_source(db):
     for fake in [llm.FakeTextModel(fail=TimeoutError()), llm.FakeTextModel(reply="not json"),
-                 llm.FakeTextModel(reply='{"other": 1}')]:
+                 llm.FakeTextModel(reply='{"other": 1}'), llm.FakeTextModel(reply='{"needed": "no"}')]:
         llm.use(fake)
         assert await grading.grade("Q?", SOURCES) == SOURCES
 
@@ -47,7 +46,7 @@ async def test_thanks_gets_an_answer_without_sources_or_citations(user, db):
     await ready_pdf(user)
 
     def reply(prompt):  # the grader's call; the rewrite gets the same fake but ignores odd replies
-        return json.dumps({"useful": []}) if "Message:" in prompt else "thanks!"
+        return json.dumps({"needed": False}) if "Message:" in prompt else "thanks!"
 
     fake = llm.FakeTextModel(reply=reply, answer="You're welcome! [1]")
     llm.use(fake)

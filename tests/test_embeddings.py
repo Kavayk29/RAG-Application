@@ -28,7 +28,7 @@ REFUNDS = {
 
 async def search(user, question: str, limit: int = 20):
     vector = await embeddings.embed_query(question)
-    return await storage.search_chunks(user.id, vector, embeddings.model_name(), limit)
+    return await storage.search_chunks(user.id, vector, "", embeddings.model_name(), limit)
 
 
 # ---------- the embedder ----------
@@ -220,7 +220,7 @@ async def test_chunks_from_another_embedding_model_are_not_compared(user, db):
     await upload(user, pdf_with(REFUNDS))
     await worker.process_next()
     vector = await embeddings.embed_query("refund")
-    assert await storage.search_chunks(user.id, vector, "some-other-model/768") == []
+    assert await storage.search_chunks(user.id, vector, "refund", "some-other-model/768") == []
 
 
 async def test_the_vector_index_exists(db):

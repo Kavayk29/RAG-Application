@@ -109,6 +109,12 @@ ALTER TABLE chunks ADD COLUMN IF NOT EXISTS embedding_model TEXT;
 CREATE INDEX IF NOT EXISTS chunks_embedding ON chunks USING hnsw (embedding vector_cosine_ops);
 -- Search always filters by user; this index lets Postgres find one user's chunks fast.
 CREATE INDEX IF NOT EXISTS chunks_user ON chunks (user_id);
+-- Phase 6: keyword search. Each chunk's words as root forms ("Refunds" -> 'refund'), with positions.
+-- GENERATED ... STORED: Postgres fills it in from text on every insert, and for the chunks already saved.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS search_words tsvector
+    GENERATED ALWAYS AS (to_tsvector('english', text)) STORED;
+-- GIN = an inverted index: each word -> the chunks that contain it, like the index at the back of a book.
+CREATE INDEX IF NOT EXISTS chunks_search_words ON chunks USING gin (search_words);
 -- processing_started_at: when the worker took it, so a PDF left "processing" by a crashed worker can be found.
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS processing_started_at TIMESTAMPTZ;
 
@@ -389,10 +395,20 @@ async def touch_document(document_id: int) -> None:
     )
 
 
-async def search_chunks(user_id: int, query_vector: list[float], embedding_model: str, limit: int = 20) -> list[dict]:
-    """The chunks closest in meaning to the question, from this user's PDFs only, closest first.
+async def search_chunks(
+    user_id: int, query_vector: list[float], query_text: str, embedding_model: str, limit: int = 20, rrf_k: int = 60
+) -> list[dict]:
+    """Hybrid search over this user's ready PDFs: meaning AND exact words, merged with RRF. Best first.
 
-    similarity = 1 - cosine distance: 1 means the same meaning, 0 unrelated.
+    1. Vector search: the `limit` chunks closest in meaning (pgvector HNSW, cosine).
+    2. Keyword search: the `limit` chunks sharing the most words with the question (GIN index, ts_rank).
+       The question's words are joined with OR, so a chunk needs only some of them.
+    3. Reciprocal Rank Fusion: each list gives a chunk 1 / (rrf_k + its position in that list); a chunk in
+       both lists gets both. Positions, not scores, because cosine and ts_rank are on different scales.
+
+    Each row also has: similarity (cosine, for every row), vector_rank and keyword_rank (None if not in that
+    list), and rrf (the merged score, used for the order).
+
     hnsw.iterative_scan: the index finds nearest chunks across ALL users, then the user filter runs. Without
     this, a user with few chunks could get back fewer results than asked for; with it, the index keeps
     looking until it has enough of this user's chunks (pgvector 0.8+).
@@ -401,17 +417,42 @@ async def search_chunks(user_id: int, query_vector: list[float], embedding_model
         await conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
         rows = await conn.fetch(
             """
+            WITH nearest AS (
+                SELECT c.id, c.embedding <=> $2 AS distance
+                FROM chunks c JOIN documents d ON d.id = c.document_id
+                WHERE c.user_id = $1 AND c.embedding_model = $3 AND d.status = 'ready'
+                ORDER BY c.embedding <=> $2
+                LIMIT $5
+            ),
+            by_meaning AS (
+                SELECT id, row_number() OVER (ORDER BY distance) AS rank FROM nearest
+            ),
+            question AS (
+                -- 'how many days for a refund' -> 'mani' & 'day' & 'refund' -> OR instead of AND
+                SELECT replace(plainto_tsquery('english', $4)::text, '&', '|')::tsquery AS words
+            ),
+            by_words AS (
+                SELECT c.id, row_number() OVER (ORDER BY ts_rank(c.search_words, q.words) DESC, c.id) AS rank
+                FROM chunks c JOIN documents d ON d.id = c.document_id, question q
+                WHERE c.user_id = $1 AND c.embedding_model = $3 AND d.status = 'ready' AND c.search_words @@ q.words
+                ORDER BY ts_rank(c.search_words, q.words) DESC, c.id
+                LIMIT $5
+            ),
+            fused AS (
+                SELECT COALESCE(m.id, w.id) AS id, m.rank AS vector_rank, w.rank AS keyword_rank,
+                       COALESCE(1.0 / ($6 + m.rank), 0) + COALESCE(1.0 / ($6 + w.rank), 0) AS rrf
+                FROM by_meaning m FULL OUTER JOIN by_words w ON w.id = m.id
+            )
             SELECT c.id, c.document_id, d.filename, c.position, c.page_start, c.page_end, c.heading_path,
-                   c.text, c.token_count, 1 - (c.embedding <=> $2) AS similarity
-            FROM chunks c JOIN documents d ON d.id = c.document_id
-            WHERE c.user_id = $1 AND c.embedding_model = $3 AND d.status = 'ready'
-            ORDER BY c.embedding <=> $2
-            LIMIT $4
+                   c.text, c.token_count, 1 - (c.embedding <=> $2) AS similarity,
+                   f.vector_rank, f.keyword_rank, f.rrf::float8 AS rrf
+            FROM fused f JOIN chunks c ON c.id = f.id JOIN documents d ON d.id = c.document_id
+            ORDER BY f.rrf DESC, c.id
+            LIMIT $5
             """,
-            user_id, np.asarray(query_vector, dtype=np.float32), embedding_model, limit,
+            user_id, np.asarray(query_vector, dtype=np.float32), embedding_model, query_text, limit, rrf_k,
         )
-    # relaxed_order may return a few rows slightly out of order; callers rely on best-first.
-    return sorted((dict(row) for row in rows), key=lambda r: r["similarity"], reverse=True)
+    return [dict(row) for row in rows]
 
 
 async def document_counts(user_id: int) -> tuple[int, int]:
