@@ -10,6 +10,7 @@ for MemoryStore with use(), so they run offline and never touch a real bucket.
 import asyncio
 import logging
 from typing import Protocol
+from urllib.parse import quote
 
 import boto3
 from botocore.config import Config
@@ -26,6 +27,12 @@ class FileStore(Protocol):
     async def delete(self, key: str) -> int: ...
     async def delete_prefix(self, prefix: str) -> int: ...
     async def check(self) -> None: ...
+    def view_url(self, key: str, filename: str, seconds: int) -> str | None: ...
+
+
+def inline_disposition(filename: str) -> str:
+    """Show the PDF in the browser (not download it), under its own name. filename* carries any language."""
+    return f"inline; filename*=UTF-8''{quote(filename)}"
 
 
 class B2Store:
@@ -64,6 +71,22 @@ class B2Store:
                 raise
 
         return await asyncio.to_thread(download)
+
+    def view_url(self, key: str, filename: str, seconds: int) -> str | None:
+        """A presigned link: anyone holding it can read this one file, until it expires.
+
+        Signed here with our secret, with no call to B2, so it is instant. The browser then downloads the PDF
+        straight from B2, not through our server. The response-* fields make B2 send it as an inline PDF.
+        """
+        return self.client.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": self.bucket, "Key": key,
+                "ResponseContentType": "application/pdf",
+                "ResponseContentDisposition": inline_disposition(filename),
+            },
+            ExpiresIn=seconds,
+        )
 
     async def delete(self, key: str) -> int:
         """Delete one file, every version of it."""
@@ -130,6 +153,9 @@ class MemoryStore:
     async def check(self) -> None:
         pass
 
+    def view_url(self, key: str, filename: str, seconds: int) -> str | None:
+        return None  # no links: the route sends the bytes itself
+
 
 # Set at startup by connect(), or by a test with use(). None means storage is not set up, so uploads are off.
 _store: FileStore | None = None
@@ -194,3 +220,8 @@ async def delete(key: str) -> int:
 
 async def delete_prefix(prefix: str) -> int:
     return await _store.delete_prefix(prefix)
+
+
+def view_url(key: str, filename: str, seconds: int) -> str | None:
+    """A short-lived link to show the PDF, or None if the store can't make links."""
+    return _store.view_url(key, filename, seconds)

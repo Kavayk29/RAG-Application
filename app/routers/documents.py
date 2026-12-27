@@ -1,4 +1,4 @@
-"""The user's PDF library: upload a PDF, list them, delete one.
+"""The user's PDF library: upload a PDF, list them, open one (for citations), delete one.
 
 An upload is checked here, stored in object storage, and handed to the worker, which opens and reads it later.
 The answer comes back as soon as the file is safe, so the browser never waits for the slow part.
@@ -9,6 +9,7 @@ import logging
 from pathlib import PurePath
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from fastapi.responses import RedirectResponse
 
 from app import files, storage
 from app.auth import get_current_user
@@ -83,6 +84,33 @@ async def upload_document(
 async def list_documents(user: User = Depends(get_current_user)) -> list[Document]:
     """Your PDFs, newest first, with their status. The page asks again while any is still being processed."""
     return await storage.list_documents(user.id)
+
+
+@router.get("/{document_id}/view", response_class=Response)
+async def view_document(document_id: int, user: User = Depends(get_current_user)) -> Response:
+    """Open one of your PDFs in the browser. A citation links to /documents/7/view#page=3: the browser keeps
+    "#page=3" through the redirect, and its PDF viewer opens at that page.
+
+    With B2: a redirect to a 5-minute presigned link, so the PDF comes straight from B2, not through us.
+    Another user's PDF gets the same 404 as a missing one, so ids can't be probed.
+    """
+    found = await storage.document_file(user.id, document_id)
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "PDF not found")
+    if not files.enabled():
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "PDF storage isn't set up on this server")
+    key, filename = found
+    url = files.view_url(key, filename, settings.pdf_link_seconds)
+    if url:
+        # no-store: the link expires, so the browser must ask us again next time
+        return RedirectResponse(url, status.HTTP_302_FOUND, headers={"Cache-Control": "no-store"})
+    try:
+        data = await files.get(key)
+    except FileNotFoundError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "PDF not found") from None
+    return Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": files.inline_disposition(filename), "Cache-Control": "private, no-store",
+    })
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)

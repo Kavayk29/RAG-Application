@@ -37,6 +37,17 @@ class Settings(BaseSettings):
     rerank_model: str = "rerank-v3.5"
     rerank_calls_per_minute: int = 9  # trial key allows 10
     rerank_timeout_seconds: float = 10
+    # LangSmith tracing (Phase 9). Off unless both are set. TRACE_TEXT=true sends questions and PDF text
+    # too: only on your own machine. Without it, traces keep only ids, counts, timings and grades.
+    langsmith_tracing: bool = False
+    langsmith_api_key: str = ""
+    langsmith_project: str = "rag-app"
+    # The API address of your LangSmith region: US default; AWS accounts (aws.smith.langchain.com)
+    # use https://aws.api.smith.langchain.com, EU https://eu.api.smith.langchain.com
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
+    langsmith_workspace_id: str = ""  # needed when the key works across several workspaces
+    trace_text: bool = False
+    pdf_link_seconds: int = 300  # a citation's presigned B2 link works for 5 minutes
     embedding_model: str = "gemini-embedding-2"
     # Free tier: 100 embedded texts a minute (each chunk counts). PDFs and questions together stay under it.
     embedding_texts_per_minute: int = 85  # PDFs' chunks
@@ -53,6 +64,7 @@ class Settings(BaseSettings):
     helper_timeout_seconds: float = 15.0
     # Retrieval (see retrieval.py).
     search_limit: int = 20  # per search list (meaning, words); the merged list is cut to this too
+    search_retries: int = 1  # LangGraph loop: new wording + new search when the grader says not_found
     rrf_k: int = 60  # Reciprocal Rank Fusion constant: 1 / (60 + position); 60 is the standard value  # nearest chunks fetched per question
     context_token_budget: int = 4000  # chunk tokens put in the prompt: usually 6-10 chunks
     # Chunks below this are dropped. Measured with gemini-embedding-2: on-topic questions scored 0.70-0.74,

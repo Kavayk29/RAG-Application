@@ -5,8 +5,8 @@ Each worker answers up to ANSWER_CONCURRENCY chats at the same time, one questio
 
 One answer:
     1. History: a summary of old turns plus the recent ones (history.py).
-    2. Retrieval (retrieval.py): rewrite a follow-up, embed, search, pick the sources.
-       Grading (grading.py): keep only the chunks that help ("thanks!" keeps none).
+    2. Retrieval as a LangGraph graph (rag_graph.py): rewrite a follow-up, hybrid search, rerank, grade
+       (all chunks or none); on a miss, search once more with new wording.
     3. No ready PDFs: a fixed reply, no Gemini call.
     4. Otherwise the prompt (prompt.py), and Gemini's answer streamed to every open page, piece by piece.
     5. Save the answer with the sources it actually cites, and mark the question done, together.
@@ -17,8 +17,9 @@ import logging
 import time
 
 import asyncpg
+from langsmith import traceable
 
-from app import answers, grading, history, live, prompt, retrieval
+from app import answers, history, live, prompt, rag_graph, tracing
 from app.answers import Job
 from app.config import get_settings
 from app.llm import LLMError, stream_answer
@@ -33,12 +34,14 @@ DATABASE_RETRY_SECONDS = 2
 
 # ---------- One question ----------
 
+@traceable(name="question", run_type="chain")
 async def answer(job: Job) -> None:
     started = time.perf_counter()
     log = {"message_id": job.message_id, "chat_id": job.chat_id, "attempt": job.attempts,
            "queue_wait_ms": job.queue_wait_ms}
 
     def write(result: str, **fields) -> None:
+        tracing.note(result=result, **log, **fields)  # ids and numbers on the question's trace
         logger.log(logging.INFO if result == "done" else logging.WARNING, "answer",
                    extra={"result": result, "total_ms": round((time.perf_counter() - started) * 1000), **log, **fields})
 
@@ -48,9 +51,10 @@ async def answer(job: Job) -> None:
     await live.publish_started(job.chat_id, job.message_id)
     try:
         summary, recent = await history.load(job)
-        found = await retrieval.retrieve(job.user_id, job.question, recent)
-        sources = await grading.grade(found.question, found.sources)
-        log |= {"found": len(found.sources), "sources": len(sources), "rewritten": found.rewritten}
+        state = await rag_graph.run(job.user_id, job.question, recent)
+        found, sources = state["found"], state["sources"]
+        log |= {"found": len(found.sources), "sources": len(sources), "rewritten": found.rewritten,
+                "grade": state["reason"], "searches": len(state["queries"])}
         if found.ready_documents == 0:
             text = prompt.STILL_PROCESSING if found.pending_documents else prompt.NO_DOCUMENTS
             await live.publish(job.chat_id, "piece", job.message_id, text=text)

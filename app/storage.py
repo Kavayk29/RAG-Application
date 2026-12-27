@@ -16,7 +16,10 @@ import redis.asyncio as redis
 from redis.asyncio.retry import Retry
 from redis.backoff import ConstantBackoff
 
+from langsmith import traceable
+
 from app.config import get_settings
+from app import tracing
 from app.files import document_key
 from app.models import Chat, Citation, Document, Message, Session, User
 
@@ -297,6 +300,16 @@ async def list_documents(user_id: int) -> list[Document]:
     return [Document(**row) for row in rows]
 
 
+async def document_file(user_id: int, document_id: int) -> tuple[str, str] | None:
+    """(storage_key, filename) of one of this user's PDFs, or None (not theirs, missing, or not stored yet)."""
+    row = await _pg_pool.fetchrow(
+        "SELECT storage_key, filename FROM documents WHERE id = $1 AND user_id = $2 AND storage_key IS NOT NULL "
+        "AND status <> 'uploading'",
+        document_id, user_id,
+    )
+    return (row["storage_key"], row["filename"]) if row else None
+
+
 async def document_storage_key(user_id: int, document_id: int) -> str | None:
     """Where this user's document is stored. None if it doesn't exist or belongs to someone else."""
     return await _pg_pool.fetchval(
@@ -395,6 +408,7 @@ async def touch_document(document_id: int) -> None:
     )
 
 
+@traceable(name="hybrid_search", run_type="retriever")
 async def search_chunks(
     user_id: int, query_vector: list[float], query_text: str, embedding_model: str, limit: int = 20, rrf_k: int = 60
 ) -> list[dict]:
@@ -452,7 +466,10 @@ async def search_chunks(
             """,
             user_id, np.asarray(query_vector, dtype=np.float32), embedding_model, query_text, limit, rrf_k,
         )
-    return [dict(row) for row in rows]
+    found = [dict(row) for row in rows]
+    tracing.note(chunk_ids=[r["id"] for r in found], by_meaning=sum(r["vector_rank"] is not None for r in found),
+                 by_words=sum(r["keyword_rank"] is not None for r in found))
+    return found
 
 
 async def document_counts(user_id: int) -> tuple[int, int]:

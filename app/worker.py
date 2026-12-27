@@ -189,7 +189,7 @@ async def run_answers(stop: asyncio.Event) -> None:
 
 async def _main() -> None:
     """python -m app.worker: run the PDF worker and the answer worker on their own, until Ctrl+C."""
-    from app import llm, rerank
+    from app import llm, rerank, tracing
     from app.logging_setup import setup_logging
 
     setup_logging()
@@ -198,6 +198,7 @@ async def _main() -> None:
     embeddings.connect()
     llm.connect()
     rerank.connect()
+    tracing.setup()
     stop = asyncio.Event()
     try:
         await asyncio.gather(run(stop), run_answers(stop))

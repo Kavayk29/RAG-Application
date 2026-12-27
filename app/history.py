@@ -11,6 +11,8 @@ Postgres keeps every message, so the user can still read the folded ones. Only G
 import logging
 from itertools import groupby
 
+from langsmith import traceable
+
 from app import llm, storage
 from app.answers import Job
 from app.chunking import count_tokens
@@ -61,6 +63,7 @@ async def summarize(old_summary: str, messages: list[Message]) -> str:
     return text.strip()
 
 
+@traceable(name="history", run_type="chain")
 async def load(job: Job) -> tuple[str, list[Message]]:
     """(summary, recent messages) for this question: everything finished before it in the chat."""
     summary, until = await storage.chat_summary(job.chat_id)

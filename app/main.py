@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import embeddings, files, llm, rerank, storage
+from app import embeddings, files, llm, rerank, storage, tracing
 from app.config import get_settings
 from app.logging_setup import setup_logging
 from app.request_log import RequestLogMiddleware
@@ -51,6 +51,7 @@ async def lifespan(app: FastAPI):
     embeddings.connect()  # Gemini embeddings; without GEMINI_API_KEY, PDFs wait in the queue
     llm.connect()  # Gemini text models: rewriting questions and writing answers
     rerank.connect()  # Cohere reranker; without COHERE_API_KEY, the search order is kept
+    tracing.setup()  # LangSmith; off without LANGSMITH_TRACING + LANGSMITH_API_KEY
     stop_worker, worker_tasks = asyncio.Event(), []
     if settings.run_worker_in_api:
         from app import worker  # only needed in this mode

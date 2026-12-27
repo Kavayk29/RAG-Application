@@ -16,6 +16,7 @@ from typing import Protocol
 
 from google import genai
 from google.genai import errors, types
+from langsmith import traceable
 
 from app.config import get_settings
 
@@ -164,6 +165,7 @@ async def complete(model: str, system: str, prompt: str, max_output_tokens: int,
     return await _model.complete(model, system, prompt, max_output_tokens, json=json)
 
 
+@traceable(name="answer", run_type="llm")
 async def stream_answer(system: str, turns: Turns) -> AsyncIterator[str]:
     """The answer in pieces. Raises LLMError if Gemini can't answer.
 

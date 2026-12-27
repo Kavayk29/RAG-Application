@@ -15,8 +15,10 @@ import time
 from typing import Protocol
 
 import httpx
+from langsmith import traceable
 
 from app.config import get_settings
+from app import tracing
 from app.embeddings import RateLimiter
 
 settings = get_settings()
@@ -89,6 +91,7 @@ def enabled() -> bool:
     return _reranker is not None
 
 
+@traceable(name="rerank", run_type="chain")
 async def rerank(query: str, chunks: list[dict]) -> list[dict]:
     """The chunks, most relevant first, each with `rerank_score`. Unchanged if off or on any failure."""
     if _reranker is None or len(chunks) < 2:
@@ -103,6 +106,7 @@ async def rerank(query: str, chunks: list[dict]) -> list[dict]:
         return chunks
     scored = [c | {"rerank_score": s} for c, s in zip(chunks, scores)]
     scored.sort(key=lambda c: c["rerank_score"], reverse=True)  # stable: ties keep the RRF order
+    tracing.note(order=[c["id"] for c in scored], scores=[round(c["rerank_score"], 3) for c in scored])
     logger.info(
         "reranked",
         extra={

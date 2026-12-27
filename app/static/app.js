@@ -367,10 +367,12 @@ function finishAnswer(questionId, text, citations) {
   if (!answer) return;
   const body = document.createElement("p");
   body.className = "text";
+  const byNumber = new Map((citations || []).map((c) => [c.n, c]));
   for (const part of text.split(/(\[\d+\])/)) {
     if (/^\[\d+\]$/.test(part)) {
-      const cite = document.createElement("span");
-      cite.className = "cite";
+      const source = byNumber.get(Number(part.slice(1, -1)));
+      const cite = source ? sourceLink(source) : document.createElement("span");
+      cite.classList.add("cite");
       cite.textContent = part;
       body.append(cite);
     } else {
@@ -388,10 +390,22 @@ function sourcesList(citations) {
   for (const c of citations) {
     const item = document.createElement("li");
     const pages = c.page_start === c.page_end ? `p. ${c.page_start}` : `pp. ${c.page_start}–${c.page_end}`;
-    item.textContent = `[${c.n}] ${c.filename}, ${pages}`;
+    const link = sourceLink(c);
+    link.textContent = `[${c.n}] ${c.filename}, ${pages}`;
+    item.append(link);
     list.append(item);
   }
   return list;
+}
+
+// A citation opens its PDF in a new tab at the cited page: the browser's PDF viewer reads "#page=N".
+function sourceLink(c) {
+  const link = document.createElement("a");
+  link.href = `/documents/${encodeURIComponent(c.document_id)}/view#page=${encodeURIComponent(c.page_start)}`;
+  link.target = "_blank";
+  link.rel = "noopener";  // the new tab can't reach back into this page
+  link.title = `Open ${c.filename} at page ${c.page_start}`;
+  return link;
 }
 
 // A failed question pauses its chat: the questions after it wait until it is retried or removed.

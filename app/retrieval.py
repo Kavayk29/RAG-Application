@@ -22,6 +22,8 @@ import logging
 import time
 from dataclasses import dataclass
 
+from langsmith import traceable
+
 from app import embeddings, llm, rerank, storage
 from app.config import get_settings
 from app.models import Citation, Message
@@ -80,6 +82,7 @@ def _history_text(history: list[Message]) -> str:
     return "\n".join(lines)
 
 
+@traceable(name="rewrite", run_type="chain")
 async def rewrite_question(question: str, history: list[Message]) -> tuple[str, bool]:
     """(question to search with, whether it was rewritten). Any failure falls back to the original:
     a weaker search is better than no answer."""
@@ -99,6 +102,27 @@ async def rewrite_question(question: str, history: list[Message]) -> tuple[str, 
         return question, False
     logger.info("question rewritten", extra={"duration_ms": round((time.perf_counter() - started) * 1000)})
     return rewritten, rewritten != question
+
+
+RETRY_SYSTEM = """A search of the user's PDFs found nothing that answers their question.
+Write ONE new search query for the same question, worded differently: use synonyms, the formal terms a
+document would use, or the key nouns alone. Keep the user's language. Do not answer the question.
+Return only the query, on one line, without quotes."""
+
+
+@traceable(name="reword", run_type="chain")
+async def retry_query(question: str, tried: list[str]) -> str | None:
+    """A differently worded search for a question whose search missed, or None if none can be made."""
+    prompt = f"Question: {question}\nAlready searched (found nothing useful):\n" + "\n".join(f"- {q}" for q in tried)
+    try:
+        text = await llm.complete(settings.rewrite_model, RETRY_SYSTEM, prompt, max_output_tokens=100)
+    except Exception as error:
+        logger.warning("retry query failed", extra={"error": type(error).__name__})
+        return None
+    query = text.strip().strip('"').strip()
+    if not query or "\n" in query or len(query) > MAX_REWRITE_CHARS or query.lower() in {t.lower() for t in tried}:
+        return None
+    return query
 
 
 def pick_sources(chunks: list[dict], token_budget: int, min_similarity: float) -> list[Source]:
@@ -123,13 +147,19 @@ def pick_sources(chunks: list[dict], token_budget: int, min_similarity: float) -
     return chosen
 
 
-async def retrieve(user_id: int, question: str, history: list[Message]) -> Retrieval:
-    """Raises if the question can't be embedded (the caller turns that into a failed answer)."""
+async def retrieve(user_id: int, question: str, history: list[Message], search_question: str | None = None) -> Retrieval:
+    """Raises if the question can't be embedded (the caller turns that into a failed answer).
+
+    search_question: search with exactly this (a retry's new wording) instead of rewriting the question.
+    """
     ready, pending = await storage.document_counts(user_id)
     if ready == 0:  # nothing to search: no rewrite, no embedding call
         return Retrieval(question, False, [], ready, pending)
 
-    search_question, rewritten = await rewrite_question(question, history)
+    if search_question is None:
+        search_question, rewritten = await rewrite_question(question, history)
+    else:
+        rewritten = search_question != question
     started = time.perf_counter()
     vector = await embeddings.embed_query(search_question)
     chunks = await storage.search_chunks(

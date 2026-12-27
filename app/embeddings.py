@@ -24,6 +24,8 @@ import math
 import re
 import time
 from collections.abc import Awaitable, Callable
+
+from langsmith import traceable
 from typing import Protocol
 
 from app.config import get_settings
@@ -210,6 +212,7 @@ async def embed_documents(chunks: list, on_batch: OnBatch | None = None) -> list
     return await _embedder.embed(texts, on_batch)
 
 
+@traceable(name="embed_query", run_type="embedding")
 async def embed_query(question: str) -> list[float]:
     if _query_embedder is None:
         raise RuntimeError("no embedder configured")
