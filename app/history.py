@@ -13,7 +13,7 @@ from itertools import groupby
 
 from langsmith import traceable
 
-from app import llm, storage
+from app import guards, llm, storage
 from app.answers import Job
 from app.chunking import count_tokens
 from app.config import get_settings
@@ -52,6 +52,7 @@ def split(messages: list[Message], summary: str, budget: int) -> tuple[list[Mess
     return to_fold, [m for t in turns for m in t]
 
 
+@traceable(name="summary_llm", run_type="llm")
 async def summarize(old_summary: str, messages: list[Message]) -> str:
     transcript = "\n".join(f"{'User' if m.role == 'user' else 'Assistant'}: {m.content}" for m in messages)
     prompt = (
@@ -68,6 +69,9 @@ async def load(job: Job) -> tuple[str, list[Message]]:
     """(summary, recent messages) for this question: everything finished before it in the chat."""
     summary, until = await storage.chat_summary(job.chat_id)
     recent = [m for m in await storage.history_before(job.chat_id, job.message_id) if _turn(m) > until]
+    # A blocked turn is left out with its question: the jailbreak text must not reach the next rewrite or answer.
+    blocked = {_turn(m) for m in recent if m.role == "assistant" and m.content in guards.FIXED_REPLIES}
+    recent = [m for m in recent if _turn(m) not in blocked]
     to_fold, to_keep = split(recent, summary, settings.history_token_budget)
     if not to_fold:
         return summary, recent

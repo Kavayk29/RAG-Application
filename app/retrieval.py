@@ -11,7 +11,7 @@
     6. Number them [1]..[n], so the answer can cite them and we can map each number back.
     7. Mark those PDFs as used, so the 30-day cleanup leaves them alone.
 
-Every message is searched, even "thanks!". Then grading.py checks which of the chunks actually help, and
+Every message is searched, even "thanks!". Then chunk_check.py checks which of the chunks actually help, and
 only those go to the answer (none for small talk).
 
 After step 3, rerank.py reorders the merged chunks with a cross-encoder (Cohere), so step 5 keeps the
@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 from langsmith import traceable
 
-from app import embeddings, llm, rerank, storage
+from app import embeddings, llm, rerank, storage, tracing
 from app.config import get_settings
 from app.models import Citation, Message
 
@@ -82,12 +82,13 @@ def _history_text(history: list[Message]) -> str:
     return "\n".join(lines)
 
 
-@traceable(name="rewrite", run_type="chain")
+@traceable(name="rewrite_llm", run_type="llm")
 async def rewrite_question(question: str, history: list[Message]) -> tuple[str, bool]:
     """(question to search with, whether it was rewritten). Any failure falls back to the original:
     a weaker search is better than no answer."""
     chat = _history_text(history)
-    if not chat:
+    if not chat:  # the first question of a chat has nothing to resolve: no Gemini call
+        tracing.note(skipped="no history")
         return question, False
     prompt = f"Chat so far:\n{chat}\n\nLatest question: {question}"
     started = time.perf_counter()
@@ -110,7 +111,7 @@ document would use, or the key nouns alone. Keep the user's language. Do not ans
 Return only the query, on one line, without quotes."""
 
 
-@traceable(name="reword", run_type="chain")
+@traceable(name="reword_llm", run_type="llm")
 async def retry_query(question: str, tried: list[str]) -> str | None:
     """A differently worded search for a question whose search missed, or None if none can be made."""
     prompt = f"Question: {question}\nAlready searched (found nothing useful):\n" + "\n".join(f"- {q}" for q in tried)

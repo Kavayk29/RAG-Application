@@ -14,6 +14,10 @@ os.environ.update(
     S3_BUCKET="",  # so the app never builds the real B2 store, even if .env has the settings
     RUN_WORKER_IN_API="false",  # tests run the worker's steps themselves, one at a time
     GEMINI_API_KEY="",  # tests never call Gemini: they use FakeEmbedder and FakeTextModel
+    GROQ_API_KEY="",  # Groq is never called: llm.use_groq() swaps in a fake where a test needs it
+    CLOUDFLARE_API_TOKEN="",  # nor Cloudflare
+    GROUNDEDNESS_CHECK="false",  # test_groundedness.py turns it on
+    INPUT_CHECK="false",  # test_guards.py turns it on; otherwise it would take FakeTextModel's replies
 )
 
 import secrets  # noqa: E402
@@ -43,6 +47,8 @@ async def db():
     files.use(files.MemoryStore())
     embeddings.use(embeddings.FakeEmbedder())
     llm.use(llm.FakeTextModel())
+    llm.use_groq(None)  # off: chunk checker and judge calls go to the fallback (the fake above)
+    llm.use_provider("cf", None)
     rerank.use(None)  # off by default: tests see the search's own order; test_rerank.py turns it on
     yield storage.postgres()
     files.use(None)

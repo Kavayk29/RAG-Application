@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     rerank_calls_per_minute: int = 9  # trial key allows 10
     rerank_timeout_seconds: float = 10
     # LangSmith tracing (Phase 9). Off unless both are set. TRACE_TEXT=true sends questions and PDF text
-    # too: only on your own machine. Without it, traces keep only ids, counts, timings and grades.
+    # too: only on your own machine. Without it, traces keep only ids, counts, timings and chunk-check verdicts.
     langsmith_tracing: bool = False
     langsmith_api_key: str = ""
     langsmith_project: str = "rag-app"
@@ -55,16 +55,50 @@ class Settings(BaseSettings):
     # Text models. chat_model writes answers (part 4); rewrite_model turns a follow-up into a self-contained
     # question before search. Check the names your key can use with client.models.list() when Google retires one.
     chat_model: str = "gemini-3.5-flash-lite"  # 3.5-flash took 30-35 s per call when tested (high demand)
-    # Free tier: 15 calls a minute PER MODEL. The helpers (rewrite, grader, summary) use a different model from
-    # the answers, so each gets its own 15. Measured: 3.1-flash-lite grades in 0.4-1.0 s with the same decisions.
+    # Free tier: 15 calls a minute PER MODEL. The helpers (rewrite, chunk checker, summary) use a different model from
+    # the answers, so each gets its own 15. Measured: 3.1-flash-lite checks chunks in 0.4-1.0 s with the same decisions.
     rewrite_model: str = "gemini-3.1-flash-lite"
-    grader_model: str = "gemini-3.1-flash-lite"  # checks which found chunks help (grading.py)
+    # The checking calls run on another company's models (Cloudflare Workers AI, "cf:<model>"), so a checker
+    # doesn't share the answer model's blind spots. "groq:<model>" works the same way. On any failure (no key,
+    # 429, down) the call goes to fallback_model on Gemini instead, so the app never breaks.
+    # Cloudflare picks, measured on our real prompts (2026-12-29): the chunk checker 6/6 on 20 chunks at 1.2 s and ~64
+    # neurons; the 8B model missed one. About 66 neurons per question with the guard: ~150 questions a day free.
+    chunk_checker_model: str = "cf:@cf/meta/llama-3.3-70b-instruct-fp8-fast"  # on the user's path (chunk_check.py)
+    # Groundedness check (groundedness.py): after each answer, in the background, for the developer only.
+    groundedness_check: bool = True
+    # Cloudflare GPT-OSS 120B on "medium" (2026-12-29): caught both made-up answers and passed correct ones 4/4,
+    # ~100 neurons and 2-4 s a call. Background work, so speed doesn't matter. With guard + chunk checker that is
+    # ~170 neurons a question: about 55 questions a day on the free 10,000.
+    judge_model: str = "cf:@cf/openai/gpt-oss-120b"
+    judge_reasoning_effort: str = "medium"
+    judge_max_tokens: int = 1024
+    fallback_model: str = "gemini-3.1-flash-lite"
+    # Guardrails (guards.py). Input: one call checks the user's message for prompt injection and harmful
+    # requests, alongside the search. Its own Groq model, so it doesn't use the chunk checker's daily quota.
+    input_check: bool = True
+    guard_model: str = "cf:@cf/meta/llama-3.1-8b-instruct-fast"  # 10/10 on the guard set, 0.5 s, ~1.5 neurons
+    # (Llama 3.3 70B replied in the wrong format here: ["ok"] instead of "ok".)
+    # Output moderation: Gemini's own safety filter on the answer (OFF, BLOCK_ONLY_HIGH, BLOCK_MEDIUM_AND_ABOVE...)
+    answer_safety_threshold: str = "BLOCK_ONLY_HIGH"
+    # Output PII masking (guards.py), OFF: each user only ever sees their own PDFs, so the data is theirs to see.
+    # Turn it on ("card,iban,national_id,secret") if PDFs are ever shared between users (a company knowledge
+    # base, where the uploader and the reader differ). Logs and traces never hold text either way.
+    pii_mask_types: str = ""
+    groq_api_key: str = ""
+    # Cloudflare Workers AI ("cf:<model>"): free 10,000 neurons a day, shared by all its models.
+    cloudflare_account_id: str = ""
+    cloudflare_api_token: str = ""
+    cloudflare_calls_per_minute: int = 60
+    groq_timeout_seconds: float = 15.0
+    groq_calls_per_minute: int = 9  # under the free 10, per model
+    # gpt-oss thinks before it replies, and the thinking counts against the token cap: room for it on top.
+    groq_reasoning_tokens: int = 1024
     text_calls_per_minute: int = 14  # per model; calls over this wait their turn instead of failing with 429
     helper_thinking_level: str = "minimal"  # small tasks like the rewrite: thinking only adds seconds
     helper_timeout_seconds: float = 15.0
     # Retrieval (see retrieval.py).
     search_limit: int = 20  # per search list (meaning, words); the merged list is cut to this too
-    search_retries: int = 1  # LangGraph loop: new wording + new search when the grader says not_found
+    search_retries: int = 1  # LangGraph loop: new wording + new search when the chunk checker says not_found
     rrf_k: int = 60  # Reciprocal Rank Fusion constant: 1 / (60 + position); 60 is the standard value  # nearest chunks fetched per question
     context_token_budget: int = 4000  # chunk tokens put in the prompt: usually 6-10 chunks
     # Chunks below this are dropped. Measured with gemini-embedding-2: on-topic questions scored 0.70-0.74,
@@ -87,6 +121,10 @@ class Settings(BaseSettings):
     answer_max_attempts: int = 3  # for answers that break off halfway or whose worker died
     queue_poll_seconds: float = 2.0  # workers are woken on new questions; this check is the safety net
     queue_max_per_user: int = 10  # unanswered questions one user may have; each one costs Gemini calls
+    # Per-user rate limit on asking (and retrying), on top of the queue limit: stops one user from spending the
+    # shared free-tier quota. Counted in Redis, so all API processes share it.
+    questions_per_minute: int = 10
+    questions_per_day: int = 200
     max_question_chars: int = 2000
     # PDF files live in object storage: Backblaze B2, through its S3-compatible API. Use a separate bucket per
     # environment (dev on your PC, prod on Render), each with a key that can reach only that bucket.

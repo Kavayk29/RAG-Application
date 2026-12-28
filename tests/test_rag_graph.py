@@ -16,16 +16,16 @@ def no_floor(monkeypatch):
 
 
 class Script:
-    """A fake model for the helper calls: the grader answers from a list, the retry rewrite with a fixed query."""
+    """A fake model for the helper calls: the chunk checker answers from a list, the retry rewrite with a fixed query."""
 
-    def __init__(self, grades: list[dict], retry: str = "termination notice days"):
-        self.grades, self.retry = list(grades), retry
+    def __init__(self, checks: list[dict], retry: str = "termination notice days"):
+        self.checks, self.retry = list(checks), retry
         self.seen: list[str] = []
 
     def __call__(self, prompt: str) -> str:
-        if "Message:" in prompt:  # the grader
-            self.seen.append("grade")
-            return json.dumps(self.grades.pop(0))
+        if "Message:" in prompt:  # the chunk checker
+            self.seen.append("check")
+            return json.dumps(self.checks.pop(0))
         if "Already searched" in prompt:  # the retry rewrite
             self.seen.append("reword")
             return self.retry
@@ -42,21 +42,21 @@ async def test_a_hit_answers_after_one_search(user, db):
     script = Script([{"needed": True, "reason": "answers"}])
     state = await run(user, script)
     assert state["reason"] == "answers" and state["sources"] and len(state["queries"]) == 1
-    assert script.seen == ["grade"]
+    assert script.seen == ["check"]
 
 
 async def test_small_talk_is_never_retried(user, db):
     await ready(user)
     script = Script([{"needed": False, "reason": "small_talk"}])
     state = await run(user, script)
-    assert state["sources"] == [] and state["reason"] == "small_talk" and script.seen == ["grade"]
+    assert state["sources"] == [] and state["reason"] == "small_talk" and script.seen == ["check"]
 
 
 async def test_a_miss_is_searched_again_with_new_wording(user, db):
     await ready(user)
     script = Script([{"needed": False, "reason": "not_found"}, {"needed": True, "reason": "answers"}])
     state = await run(user, script)
-    assert script.seen == ["grade", "reword", "grade"]
+    assert script.seen == ["check", "reword", "check"]
     assert state["queries"] == ["What is the notice period?", "termination notice days"]
     assert state["reason"] == "answers" and state["sources"]
     assert state["found"].question == "termination notice days"
@@ -66,7 +66,7 @@ async def test_the_retry_is_used_only_once(user, db):
     await ready(user)
     script = Script([{"needed": False, "reason": "not_found"}, {"needed": False, "reason": "not_found"}])
     state = await run(user, script)
-    assert script.seen == ["grade", "reword", "grade"]  # no second reword
+    assert script.seen == ["check", "reword", "check"]  # no second reword
     assert state["sources"] == [] and state["reason"] == "not_found" and len(state["queries"]) == 2
 
 
@@ -74,7 +74,7 @@ async def test_no_new_wording_stops_the_loop(user, db):
     await ready(user)
     script = Script([{"needed": False, "reason": "not_found"}], retry="What is the notice period?")  # same as tried
     state = await run(user, script)
-    assert script.seen == ["grade", "reword"] and len(state["queries"]) == 1 and state["sources"] == []
+    assert script.seen == ["check", "reword"] and len(state["queries"]) == 1 and state["sources"] == []
 
 
 async def test_without_pdfs_nothing_is_graded(user, db):
@@ -106,3 +106,15 @@ def test_tracing_hides_text_unless_asked(monkeypatch):
     tracing.setup()
     assert os.environ["LANGSMITH_HIDE_INPUTS"] == "false"
     monkeypatch.setenv("LANGSMITH_TRACING", "false")  # leave tracing off for the other tests
+
+
+def test_gemini_token_counts_go_to_the_trace_with_thinking_as_output(monkeypatch):
+    from types import SimpleNamespace
+
+    from app import llm, tracing
+
+    seen = []
+    monkeypatch.setattr(tracing, "usage", lambda *args: seen.append(args))
+    llm._record_usage("m", SimpleNamespace(prompt_token_count=100, candidates_token_count=20, thoughts_token_count=5))
+    llm._record_usage("m", None)  # no counts: nothing recorded
+    assert seen == [("m", 100, 25)]

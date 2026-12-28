@@ -4,12 +4,16 @@ It runs inside the API process (RUN_WORKER_IN_API=true) or with the PDF worker (
 Each worker answers up to ANSWER_CONCURRENCY chats at the same time, one question per chat.
 
 One answer:
+    0. Input guardrail (guards.py), at the same time as steps 1-2: injection or a harmful request gets a
+       fixed reply and nothing else runs.
     1. History: a summary of old turns plus the recent ones (history.py).
-    2. Retrieval as a LangGraph graph (rag_graph.py): rewrite a follow-up, hybrid search, rerank, grade
+    2. Retrieval as a LangGraph graph (rag_graph.py): rewrite a follow-up, hybrid search, rerank, chunk check
        (all chunks or none); on a miss, search once more with new wording.
     3. No ready PDFs: a fixed reply, no Gemini call.
-    4. Otherwise the prompt (prompt.py), and Gemini's answer streamed to every open page, piece by piece.
+    4. Otherwise the prompt (prompt.py), and Gemini's answer streamed to every open page, piece by piece,
+       through the output guardrails: Gemini's safety filter, and PII masking (guards.py).
     5. Save the answer with the sources it actually cites, and mark the question done, together.
+    6. In the background: the groundedness check (groundedness.py). The user doesn't wait for it.
 """
 
 import asyncio
@@ -19,10 +23,10 @@ import time
 import asyncpg
 from langsmith import traceable
 
-from app import answers, history, live, prompt, rag_graph, tracing
+from app import answers, groundedness, guards, history, live, prompt, rag_graph, tracing
 from app.answers import Job
 from app.config import get_settings
-from app.llm import LLMError, stream_answer
+from app.llm import LLMError, SafetyBlocked, stream_answer
 
 settings = get_settings()
 logger = logging.getLogger("app.answer_worker")
@@ -49,26 +53,42 @@ async def answer(job: Job) -> None:
         return await _fail(job, UNKNOWN_ERROR, write, "WorkerDied")
 
     await live.publish_started(job.chat_id, job.message_id)
+    # The input check runs while history and search run, so it adds no wait. Blocked: their work is thrown away.
+    guard = asyncio.create_task(guards.check_input(job.question))
+    sources, from_sources = [], False
     try:
         summary, recent = await history.load(job)
         state = await rag_graph.run(job.user_id, job.question, recent)
+        check = await guard
         found, sources = state["found"], state["sources"]
         log |= {"found": len(found.sources), "sources": len(sources), "rewritten": found.rewritten,
-                "grade": state["reason"], "searches": len(state["queries"])}
-        if found.ready_documents == 0:
+                "chunk_check": state["reason"], "searches": len(state["queries"]), "input": check.verdict}
+        if not check.allowed:
+            text, cited, sources = guards.BLOCKED, [], []
+            await live.publish(job.chat_id, "piece", job.message_id, text=text)
+        elif found.ready_documents == 0:
             text = prompt.STILL_PROCESSING if found.pending_documents else prompt.NO_DOCUMENTS
             await live.publish(job.chat_id, "piece", job.message_id, text=text)
             cited = []
         else:
             rules, turns = prompt.build(job.question, recent, sources, summary)
             pieces: list[str] = []
-            async for piece in stream_answer(rules, turns):
-                if not pieces:
-                    log["first_word_ms"] = round((time.perf_counter() - started) * 1000)
-                pieces.append(piece)
-                await live.publish(job.chat_id, "piece", job.message_id, text=piece)
-            text = prompt.remove_unknown_citations("".join(pieces), sources)
-            cited = prompt.cited_sources(text, sources)
+            masked: dict[str, int] = {}
+            try:
+                async for piece in guards.mask_stream(stream_answer(rules, turns), masked):
+                    if not pieces:
+                        log["first_word_ms"] = round((time.perf_counter() - started) * 1000)
+                    pieces.append(piece)
+                    await live.publish(job.chat_id, "piece", job.message_id, text=piece)
+                text = prompt.remove_unknown_citations("".join(pieces), sources)
+                cited, from_sources = prompt.cited_sources(text, sources), True
+            except SafetyBlocked as blocked:
+                # Output moderation. Not retried: the same question would be blocked again. "done" below
+                # carries the fixed reply, and the page replaces whatever words it already showed.
+                text, cited = guards.OUTPUT_BLOCKED, []
+                log["safety_blocked"] = str(blocked)
+            if masked:
+                log["pii_masked"] = masked  # types and counts only, never the values
         citations = [s.citation() for s in cited]
         answer_id = await answers.complete(job, text, citations)
     except Exception as error:
@@ -80,6 +100,8 @@ async def answer(job: Job) -> None:
         if await answers.put_back(job, delay_seconds=delay):
             await live.publish(job.chat_id, "reset", job.message_id)  # the page forgets the words so far
         return write("retry", error_type=type(error).__name__)
+    finally:
+        guard.cancel()  # already finished on the normal path; stops it when the answer broke off or was cancelled
 
     if answer_id is None:
         return write("dropped", error_type="ClaimLost")  # another worker took over, or the chat was deleted
@@ -90,6 +112,9 @@ async def answer(job: Job) -> None:
         job.chat_id, "done", job.message_id,
         answer_id=answer_id, text=text, citations=[c.model_dump() for c in citations],
     )
+    # Only answers written from sources are checked: the fixed replies and small talk have nothing to check.
+    if from_sources and sources and text != prompt.NOT_FOUND:
+        groundedness.start(answer_id, text, sources, tracing.current_run_id(), job.question)
 
 
 async def _fail(job: Job, error: str, write, error_type: str) -> None:
@@ -189,6 +214,7 @@ async def run(stop: asyncio.Event) -> None:
         if running:
             logger.info("stopping: finishing answers", extra={"running": len(running)})
             await asyncio.wait(running, timeout=20)
+        await groundedness.drain(timeout=10)  # checks still running are dropped after that: only a lost score
     finally:
         left = [*running, *helpers]
         for task in left:

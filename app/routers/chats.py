@@ -9,7 +9,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
-from app import answers, embeddings, live, llm, storage
+from app import answers, embeddings, live, llm, rate_limit, storage
 from app.auth import get_current_user
 from app.config import get_settings
 from app.models import Asked, AskRequest, Chat, ChatWithMessages, User
@@ -20,6 +20,16 @@ router = APIRouter(prefix="/chats", tags=["chats"])
 messages_router = APIRouter(prefix="/messages", tags=["chats"])
 
 CHAT_NOT_FOUND = "Chat not found"
+
+
+async def _limit_questions(user: User) -> None:
+    """429 with Retry-After when the user asks too often (rate_limit.py)."""
+    wait = await rate_limit.questions(user.id)
+    if wait is not None:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS, f"You're asking too fast. Try again in {wait} seconds.",
+            headers={"Retry-After": str(wait)},
+        )
 
 
 @router.post("", response_model=Chat, status_code=status.HTTP_201_CREATED)
@@ -60,6 +70,7 @@ async def ask(chat_id: int, body: AskRequest, user: User = Depends(get_current_u
         raise HTTPException(
             status.HTTP_413_CONTENT_TOO_LARGE, f"Questions can be at most {settings.max_question_chars} characters"
         )
+    await _limit_questions(user)
     try:
         message_id = await answers.enqueue(user.id, chat_id, question)
     except answers.ChatNotFound:
@@ -106,6 +117,7 @@ async def delete_chat(chat_id: int, user: User = Depends(get_current_user)) -> N
 @messages_router.post("/{message_id}/retry", status_code=status.HTTP_204_NO_CONTENT)
 async def retry_question(message_id: int, user: User = Depends(get_current_user)) -> None:
     """Try a failed question again. A failed question pauses its chat until it is retried or removed."""
+    await _limit_questions(user)  # a retry costs the same model calls as a new question
     chat_id = await answers.retry(message_id, user.id)
     if chat_id is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "There is no failed question with this id")

@@ -1,0 +1,46 @@
+<h1>Pulse Dashboard User Manual</h1>
+<p>Pulse Dashboard is Quillbridge Analytics' product for monitoring warehouse sensors in real time. This manual covers version 7.4 of the web app and the Pulse Hub gateway device. For help, contact support@quillbridge.example.</p>
+
+<h2>1. System requirements</h2>
+<p>The web app runs in the latest two versions of Chrome, Edge, Firefox and Safari. A screen width of at least 1280 pixels is recommended. The Pulse Hub gateway needs a wired Ethernet connection or 5 GHz Wi-Fi, power over a USB-C cable of at least 30 W, and outbound access to port 8883 for the MQTT connection to the cloud.</p>
+<p>Each Pulse Hub supports up to 64 sensors. Larger sites need one Hub per 64 sensors; Hubs on the same site are grouped automatically when they are registered under the same site ID.</p>
+
+<h2>2. Setting up a new Hub</h2>
+<p>1. Connect the Hub to power and the network. The status light blinks blue while it starts.</p>
+<p>2. In the web app, open Settings, then Devices, then Add Hub, and enter the 12-character pairing code printed under the Hub.</p>
+<p>3. When the light turns solid green, the Hub is online. Pairing must be completed within 10 minutes of power-on; after that, the Hub must be restarted.</p>
+<p>4. Add sensors by pressing the pairing button on each sensor for 3 seconds while the Hub is in pairing mode.</p>
+
+<h2>3. Status lights</h2>
+<table>
+<tr><th>Light</th><th>Meaning</th></tr>
+<tr><td>Blinking blue</td><td>Starting up</td></tr>
+<tr><td>Solid green</td><td>Online and sending data</td></tr>
+<tr><td>Blinking amber</td><td>Online, but at least one sensor has not reported for 15 minutes</td></tr>
+<tr><td>Solid red</td><td>No connection to the cloud</td></tr>
+<tr><td>Blinking purple</td><td>Firmware update in progress; do not unplug</td></tr>
+</table>
+
+<h2>4. Alerts</h2>
+<p>Alerts are set per sensor in the Alerts tab. Each alert has a threshold, a duration and a channel. For example, "temperature above 8 degrees C for 10 minutes, send by SMS". Channels are email, SMS and webhook. SMS alerts are included up to 500 messages per month on the Standard plan and 5,000 on the Premium plan; above that, SMS alerts are sent by email instead.</p>
+<p>Alert history is kept for 13 months. Sensor readings are kept for 24 months on Standard and 60 months on Premium.</p>
+
+<h2>5. Error codes</h2>
+<p>The web app shows an error code in the top bar when something goes wrong. The most common codes are:</p>
+<table>
+<tr><th>Code</th><th>Meaning</th><th>What to do</th></tr>
+<tr><td>QB-1042</td><td>Hub sync timeout: the Hub did not answer within 30 seconds</td><td>Check the Hub's network cable or Wi-Fi, then restart the Hub</td></tr>
+<tr><td>QB-1107</td><td>Sensor battery below 10%</td><td>Replace the sensor battery (type CR2477) within 7 days</td></tr>
+<tr><td>QB-2210</td><td>Licence expired</td><td>An account owner renews the licence under Billing; data is kept for 30 days after expiry</td></tr>
+<tr><td>QB-2315</td><td>Sensor limit reached: the Hub already has 64 sensors</td><td>Add another Hub to the site</td></tr>
+<tr><td>QB-3307</td><td>Hub storage full: the Hub could not upload for more than 72 hours and its local buffer is full</td><td>Restore the network connection; the oldest buffered readings are dropped first</td></tr>
+<tr><td>QB-4001</td><td>Firmware signature check failed</td><td>Do not use the Hub; contact support, as the device may have been tampered with</td></tr>
+</table>
+
+<h2>6. Factory reset</h2>
+<p>To factory reset a Hub, hold the reset button for 15 seconds until the light blinks red three times. A reset removes all paired sensors and network settings from the Hub, but the sensor readings already uploaded to the cloud are kept. After a reset, the Hub must be added again with its pairing code.</p>
+
+<h2>7. Exporting data</h2>
+<p>Readings can be exported as CSV or Parquet from the Reports tab, for up to 31 days at a time. Larger exports are available through the REST API, which allows 120 requests per minute per account. API keys are created under Settings, then API, and expire after 365 days.</p>
+</content>
+</invoke>

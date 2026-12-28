@@ -1,0 +1,71 @@
+# Render Blueprint: the free demo. One web service runs the API, the PDF worker and the answer worker together.
+# Outside services: Neon (Postgres + pgvector), Upstash (Redis), Backblaze B2 (the PDFs).
+# Values marked sync: false are secrets; Render asks for them when you create the Blueprint.
+services:
+  - type: web
+    name: rag-app
+    runtime: docker
+    plan: free  # sleeps after 15 minutes without visitors, wakes in about a minute
+    healthCheckPath: /health
+    branch: main
+    autoDeployTrigger: checksPass  # deploy a new commit on main only after its GitHub Actions tests pass
+    envVars:
+      # One process does everything, so the per-model call limiters (in memory) see every call.
+      - key: RUN_WORKER_IN_API
+        value: "true"
+      - key: LOG_FORMAT
+        value: json
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: OAUTH_STATE_SECRET
+        generateValue: true
+      - key: REDIS_PREFIX
+        value: "rag:"
+
+      # Where things live
+      - key: DATABASE_URL
+        sync: false  # Neon: the direct (not -pooler) connection string, with ?sslmode=require; run CREATE EXTENSION vector once
+      - key: REDIS_URL
+        sync: false  # Upstash: the rediss:// address
+      - key: BASE_URL
+        sync: false  # this service's https://....onrender.com address; add {BASE_URL}/auth/callback in Google Cloud
+      - key: S3_ENDPOINT
+        sync: false  # e.g. https://s3.us-west-004.backblazeb2.com
+      - key: S3_REGION
+        sync: false  # the middle part of the endpoint, e.g. us-west-004
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false  # B2 keyID
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false  # B2 applicationKey
+
+      # Login
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+
+      # Models (the model names themselves are in app/config.py)
+      - key: GEMINI_API_KEY
+        sync: false  # answers, rewrites, embeddings, and the fallback for every helper
+      - key: COHERE_API_KEY
+        sync: false  # reranker; left empty, the search order is kept
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false  # input check, chunk checker and judge; left empty, they use the Gemini fallback
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false  # optional: only for models set to groq:... (none by default)
+
+      # Tracing: ids, counts and timings only. Never TRACE_TEXT=true here: traces would hold users' text.
+      - key: LANGSMITH_TRACING
+        value: "true"
+      - key: LANGSMITH_ENDPOINT
+        value: https://aws.api.smith.langchain.com  # our LangSmith account is in the AWS region
+      - key: LANGSMITH_PROJECT
+        value: rag-app
+      - key: LANGSMITH_API_KEY
+        sync: false
+      - key: TRACE_TEXT
+        value: "false"

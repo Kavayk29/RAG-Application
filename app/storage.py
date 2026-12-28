@@ -168,6 +168,18 @@ ALTER TABLE chats
 CREATE INDEX IF NOT EXISTS messages_unfinished ON messages (chat_id, id) WHERE status <> 'done';
 -- Opening a chat reads its messages from this index.
 CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id, id);
+-- Phase 9 part 2: groundedness checks (groundedness.py). One row per checked answer, for the developer.
+-- score = supported claims / claims. unsupported: the claims the sources don't back (user text: deleted
+-- with the chat, through the answer).
+CREATE TABLE IF NOT EXISTS answer_checks (
+    answer_id   BIGINT      PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    score       REAL        NOT NULL,
+    claims      INTEGER     NOT NULL,
+    supported   INTEGER     NOT NULL,
+    unsupported JSONB       NOT NULL DEFAULT '[]',
+    judge_model TEXT        NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 
@@ -699,3 +711,20 @@ async def delete_chat(user_id: int, chat_id: int) -> bool:
     """Delete the chat; its messages go with it, by cascade. False if it wasn't this user's."""
     result = await _pg_pool.execute("DELETE FROM chats WHERE id = $1 AND user_id = $2", chat_id, user_id)
     return result != "DELETE 0"
+
+
+# ---------- groundedness checks ----------
+
+async def save_answer_check(
+    answer_id: int, score: float, claims: int, supported: int, unsupported: list[str], judge_model: str
+) -> None:
+    await postgres().execute(
+        """
+        INSERT INTO answer_checks (answer_id, score, claims, supported, unsupported, judge_model)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (answer_id) DO UPDATE SET score = EXCLUDED.score, claims = EXCLUDED.claims,
+            supported = EXCLUDED.supported, unsupported = EXCLUDED.unsupported,
+            judge_model = EXCLUDED.judge_model, created_at = now()
+        """,
+        answer_id, score, claims, supported, json.dumps(unsupported), judge_model,
+    )
