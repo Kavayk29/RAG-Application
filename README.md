@@ -4,6 +4,10 @@ Upload your PDFs, ask questions, and get answers **only from those PDFs**, with 
 
 Built as a production-style RAG system: hybrid search, reranking, a self-correcting retrieval loop, guardrails, tracing, and an offline evaluation suite.
 
+**Live demo:** https://rag-app-m6pu.onrender.com (log in with Google; the free server sleeps when idle, so the first visit takes about a minute)
+
+![Tests](https://github.com/Kavayk29/RAG-Application/actions/workflows/tests.yml/badge.svg?branch=main)
+
 ## Features
 
 - **PDF library:** upload up to 20 PDFs (20 MB each). Parsed to Markdown (tables and headings kept), split into heading-aware chunks, embedded in the background.
@@ -119,7 +123,7 @@ app/
   llm.py             Gemini + OpenAI-format providers, fallback
   tracing.py         LangSmith
 evals/               golden set, PDFs, runner, scoring
-tests/               313 tests
+tests/               314 tests
 ```
 
 ## Run it on your PC
