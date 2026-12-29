@@ -197,12 +197,21 @@ def enabled() -> bool:
 
 def document_key(user_id: int, document_id: int) -> str:
     """Where a PDF's bytes live. Ids only: no filenames (no clashes, no odd characters) and no personal data."""
-    return f"users/{user_id}/{document_id}.pdf"
+    return f"{_prefix()}users/{user_id}/{document_id}.pdf"
 
 
 def user_prefix(user_id: int) -> str:
     """Every file of one user starts with this, so deleting an account deletes them all in one go."""
-    return f"users/{user_id}/"
+    return f"{_prefix()}users/{user_id}/"
+
+
+def _prefix() -> str:
+    """S3_KEY_PREFIX keeps two apps apart in one bucket. Local and live both start user ids at 1, so without it
+    a local "delete account" for user 1 would delete the LIVE user 1's PDFs too."""
+    from app.config import get_settings
+
+    prefix = get_settings().s3_key_prefix.strip("/")
+    return f"{prefix}/" if prefix else ""
 
 
 async def put(key: str, data: bytes, content_type: str = "application/pdf") -> None:

@@ -35,6 +35,8 @@ services:
         sync: false  # the middle part of the endpoint, e.g. us-west-004
       - key: S3_BUCKET
         sync: false
+      - key: S3_KEY_PREFIX
+        value: live  # the same bucket as local development: live files go under live/, so neither can touch the other's
       - key: S3_ACCESS_KEY_ID
         sync: false  # B2 keyID
       - key: S3_SECRET_ACCESS_KEY

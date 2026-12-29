@@ -131,6 +131,7 @@ class Settings(BaseSettings):
     s3_endpoint: str = ""  # e.g. https://s3.us-west-004.backblazeb2.com (shown on the bucket's page)
     s3_region: str = ""  # the middle part of the endpoint, e.g. us-west-004
     s3_bucket: str = ""
+    s3_key_prefix: str = ""  # e.g. "live": every file key starts with it (one bucket, local + live)
     s3_access_key_id: str = ""  # B2 "keyID"
     s3_secret_access_key: str = ""  # B2 "applicationKey", shown only once when the key is made
     # Upload limits. They keep one user from filling the bucket, which also keeps storage inside B2's free 10 GB.

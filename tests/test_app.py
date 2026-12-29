@@ -125,3 +125,11 @@ async def test_the_page_links_its_script_by_content_hash():
     async with client_with() as client:
         page = (await client.get("/")).text
     assert '/static/app.js?v=' in page and '/static/app.css?v=' in page
+
+
+def test_a_key_prefix_keeps_live_files_apart_from_local_ones(monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "s3_key_prefix", "live")
+    assert files.document_key(7, 12) == "live/users/7/12.pdf"
+    assert files.user_prefix(7) == "live/users/7/"
