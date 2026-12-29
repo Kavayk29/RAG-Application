@@ -6,6 +6,7 @@ services:
     name: rag-app
     runtime: docker
     plan: free  # sleeps after 15 minutes without visitors, wakes in about a minute
+    region: singapore  # next to Neon (Singapore) and Upstash Redis (Mumbai), and near users in India
     healthCheckPath: /health
     branch: main
     autoDeployTrigger: checksPass  # deploy a new commit on main only after its GitHub Actions tests pass
@@ -26,7 +27,7 @@ services:
       - key: DATABASE_URL
         sync: false  # Neon: the direct (not -pooler) connection string, with ?sslmode=require; run CREATE EXTENSION vector once
       - key: REDIS_URL
-        sync: false  # Upstash: the rediss:// address
+        sync: false  # Upstash: the rediss:// address (shared with llm-gateway: our keys all start with rag:)
       - key: BASE_URL
         sync: false  # this service's https://....onrender.com address; add {BASE_URL}/auth/callback in Google Cloud
       - key: S3_ENDPOINT
